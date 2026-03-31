@@ -68,11 +68,13 @@ describe('job runner', () => {
 
         const sitePath = path.join(tempDir, '48884222841448', 'site.json')
         const indexPath = path.join(tempDir, '48884222841448', 'index.html')
+        const indexMarkdownPath = path.join(tempDir, '48884222841448', 'index.md')
         const searchIndexPath = path.join(tempDir, '48884222841448', 'search-index.json')
         const libraryIndexPath = path.join(tempDir, 'index.html')
         const groupsJsonPath = path.join(tempDir, 'groups.json')
         const siteJson = JSON.parse(await fs.readFile(sitePath, 'utf8'))
         const indexHtml = await fs.readFile(indexPath, 'utf8')
+        const indexMarkdown = await fs.readFile(indexMarkdownPath, 'utf8')
         const searchIndex = JSON.parse(await fs.readFile(searchIndexPath, 'utf8'))
         const libraryHtml = await fs.readFile(libraryIndexPath, 'utf8')
         const groupsJson = JSON.parse(await fs.readFile(groupsJsonPath, 'utf8'))
@@ -80,6 +82,8 @@ describe('job runner', () => {
         expect(siteJson.groupName).toBe('小七姐 Prompt 提示词')
         expect(siteJson.groupId).toBe('48884222841448')
         expect(indexHtml).toContain('小七姐 Prompt 提示词')
+        expect(indexMarkdown).toContain('小七姐 Prompt 提示词 Capture Index')
+        expect(indexMarkdown).not.toContain('# 48884222841448 Capture Index')
         expect(indexHtml).not.toContain('<h1>48884222841448</h1>')
         expect(path.basename(snapshot.results[0]?.filePath ?? '')).toBe('20240512_手动引用文章测试.md')
         expect(path.basename(snapshot.results[0]?.htmlFilePath ?? '')).toBe('20240512_4844528852881528.html')
@@ -101,6 +105,116 @@ describe('job runner', () => {
     }
 
     throw new Error('job did not finish in time')
+  })
+
+  it('uses group overrides for output paths and site metadata', async () => {
+    const config: RuntimeConfig = {
+      port: 8787,
+      outputDir: tempDir,
+      zsxq: {
+        accessToken: 'token',
+        sessionId: 'session',
+        groupId: '123',
+        groupName: 'Original Group',
+        groupDescription: 'Original description',
+        apiBaseUrl: 'https://api.zsxq.com/v2',
+        requestDelayMs: 0,
+        concurrency: 1,
+      },
+    }
+
+    const runner = createJobRunner(
+      config,
+      async () => {
+        throw new Error('should not fetch topic detail')
+      },
+      async () => '',
+    )
+
+    const jobId = await runner.start(
+      [
+        {
+          topicId: 'topic-1',
+          prefetchedTopic: {
+            topic_id: 'topic-1',
+            title: 'Override topic',
+            create_time: '2026-03-31T10:00:00.000Z',
+            talk: {
+              text: 'Override body',
+              owner: { name: 'Override Author' },
+            },
+          },
+        },
+      ],
+      {
+        groupIdOverride: '456',
+        groupNameOverride: 'Override Group',
+        groupDescriptionOverride: 'Override description',
+      },
+    )
+
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+      const snapshot = runner.get(jobId)
+      if (snapshot && !['queued', 'running'].includes(snapshot.status)) {
+        expect(snapshot.status).toBe('success')
+        expect(snapshot.outputDir).toBe(path.join(tempDir, '456'))
+
+        const sitePath = path.join(tempDir, '456', 'site.json')
+        const indexPath = path.join(tempDir, '456', 'index.html')
+        const siteJson = JSON.parse(await fs.readFile(sitePath, 'utf8'))
+        const indexHtml = await fs.readFile(indexPath, 'utf8')
+
+        expect(siteJson.groupId).toBe('456')
+        expect(siteJson.groupName).toBe('Override Group')
+        expect(siteJson.groupDescription).toBe('Override description')
+        expect(indexHtml).toContain('Override Group')
+        return
+      }
+
+      await new Promise((resolve) => setTimeout(resolve, 10))
+    }
+
+    throw new Error('job did not finish in time')
+  })
+
+  it('rejects unsafe group ids before writing output', async () => {
+    const config: RuntimeConfig = {
+      port: 8787,
+      outputDir: tempDir,
+      zsxq: {
+        accessToken: 'token',
+        sessionId: 'session',
+        groupId: 'group-unsafe',
+        apiBaseUrl: 'https://api.zsxq.com/v2',
+        requestDelayMs: 0,
+        concurrency: 1,
+      },
+    }
+
+    const runner = createJobRunner(
+      config,
+      async () => {
+        throw new Error('should not fetch topic detail')
+      },
+      async () => '',
+    )
+
+    await expect(
+      runner.start([
+        {
+          topicId: 'topic-unsafe',
+          prefetchedTopic: {
+            topic_id: 'topic-unsafe',
+            title: 'Unsafe topic',
+            create_time: '2026-03-31T10:00:00.000Z',
+            talk: {
+              text: 'Unsafe body',
+              owner: { name: 'Unsafe Author' },
+            },
+          },
+        },
+      ]),
+    ).rejects.toThrow('Invalid groupId')
   })
 
   it('localizes manually referenced article links into standalone local article pages', async () => {

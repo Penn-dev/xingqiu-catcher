@@ -9,6 +9,7 @@ import { z } from 'zod'
 import { readConfig, getMissingEnv, type RuntimeConfig } from './config.js'
 import { createGroupDiscoveryService } from './services/group-discovery.js'
 import { createGroupStatusService } from './services/group-status.js'
+import { createGroupSyncService } from './services/group-sync.js'
 import { normalizeImportedTopics, extractGroupTopicsApiUrls, GROUP_TOPICS_URL_MARKER } from './services/import-normalizer.js'
 import { createJobRunner } from './services/job-runner.js'
 import { createLoginSyncService, type LoginSyncService } from './services/login-sync.js'
@@ -109,6 +110,7 @@ export function createApp(config: RuntimeConfig = readConfig(), options: CreateA
   const app = express()
   const jobRunner = createJobRunner(config)
   const zsxqClient = createZsxqClient(config)
+  const groupSyncService = createGroupSyncService(buildGroupTopicPageFetcher(config, zsxqClient))
   const groupDiscoveryService = createGroupDiscoveryService(config)
   const groupStatusService = createGroupStatusService(config.outputDir)
   const runtimeCredentialsPath = config.runtimeCredentialsPath ?? path.resolve(process.cwd(), '.local', 'credentials.json')
@@ -136,7 +138,7 @@ export function createApp(config: RuntimeConfig = readConfig(), options: CreateA
     })
   })
 
-  app.post('/api/import-topics', async (request, response) => {
+  app.post('/api/import-topics', asyncHandler(async (request, response) => {
     const bodySchema = z.object({
       rawInput: z.string().default(''),
     })
@@ -171,9 +173,9 @@ export function createApp(config: RuntimeConfig = readConfig(), options: CreateA
         normalized.topics.length -
         deduped.size,
     })
-  })
+  }))
 
-  app.post('/api/download', async (request, response) => {
+  app.post('/api/download', asyncHandler(async (request, response) => {
     const bodySchema = z.object({
       topics: z.array(
         z.object({
@@ -189,6 +191,31 @@ export function createApp(config: RuntimeConfig = readConfig(), options: CreateA
     const payload = bodySchema.parse(request.body)
     const jobId = await jobRunner.start(payload.topics as ImportedTopic[])
     response.status(202).json({ jobId })
+  }))
+
+  app.post('/api/groups/:groupId/sync', async (request, response, next) => {
+    try {
+      const paramsSchema = z.object({
+        groupId: z.string().regex(/^\d+$/, 'groupId must contain digits only'),
+      })
+      const bodySchema = z.object({
+        groupName: z.string().optional(),
+        groupDescription: z.string().optional(),
+      })
+
+      const params = paramsSchema.parse(request.params)
+      const payload = bodySchema.parse(request.body)
+      const topics = await groupSyncService.fetchAllTopics(params.groupId)
+      const jobId = await jobRunner.start(topics, {
+        groupIdOverride: params.groupId,
+        groupNameOverride: payload.groupName,
+        groupDescriptionOverride: payload.groupDescription,
+      })
+
+      response.status(202).json({ jobId })
+    } catch (error) {
+      next(error)
+    }
   })
 
   app.get('/api/jobs/:jobId', (request, response) => {
@@ -201,12 +228,12 @@ export function createApp(config: RuntimeConfig = readConfig(), options: CreateA
     response.json(snapshot)
   })
 
-  app.post('/api/open-output', async (_request, response) => {
+  app.post('/api/open-output', asyncHandler(async (_request, response) => {
     await openDirectory(config.outputDir)
     response.status(204).send()
-  })
+  }))
 
-  app.post('/api/open-file', async (request, response) => {
+  app.post('/api/open-file', asyncHandler(async (request, response) => {
     const bodySchema = z.object({
       path: z.string().min(1),
       selectFile: z.boolean().optional().default(true),
@@ -215,7 +242,7 @@ export function createApp(config: RuntimeConfig = readConfig(), options: CreateA
     const payload = bodySchema.parse(request.body)
     await openFileTarget(payload.path, payload.selectFile)
     response.status(204).send()
-  })
+  }))
 
   app.get('/api/auth/status', async (_request, response, next) => {
     try {
@@ -277,12 +304,20 @@ export function createApp(config: RuntimeConfig = readConfig(), options: CreateA
       'statusCode' in error &&
       typeof (error as { statusCode?: unknown }).statusCode === 'number'
         ? (error as { statusCode: number }).statusCode
-        : 400
+        : error instanceof z.ZodError
+          ? 400
+          : 500
 
     response.status(statusCode).json({ message })
   })
 
   return app
+}
+
+function asyncHandler(handler: (request: express.Request, response: express.Response) => Promise<void>) {
+  return (request: express.Request, response: express.Response, next: express.NextFunction) => {
+    void handler(request, response).catch(next)
+  }
 }
 
 async function openDirectory(directory: string): Promise<void> {
@@ -316,4 +351,39 @@ async function openFileTarget(targetPath: string, selectFile: boolean): Promise<
 
   const directory = selectFile ? path.dirname(resolvedPath) : resolvedPath
   await openDirectory(directory)
+}
+
+function buildGroupTopicPageFetcher(config: RuntimeConfig, zsxqClient: ReturnType<typeof createZsxqClient>) {
+  return async (groupId: string, cursor?: string) => {
+    const listUrl = buildGroupTopicsUrl(config.zsxq.apiBaseUrl, groupId, cursor)
+    const topics = await zsxqClient.fetchTopicsFromListUrl(listUrl)
+    return {
+      topics,
+      nextCursor: deriveNextCursor(topics.at(-1)?.createTimeHint),
+    }
+  }
+}
+
+function buildGroupTopicsUrl(apiBaseUrl: string, groupId: string, cursor?: string): string {
+  const url = new URL(`${apiBaseUrl}/groups/${groupId}/topics`)
+  url.searchParams.set('scope', 'all')
+  url.searchParams.set('count', '20')
+  if (cursor) {
+    url.searchParams.set('end_time', cursor)
+  }
+  return url.toString()
+}
+
+function deriveNextCursor(createTimeHint?: string): string | undefined {
+  if (!createTimeHint) {
+    return undefined
+  }
+
+  const parsed = new Date(createTimeHint)
+  const time = parsed.getTime()
+  if (Number.isNaN(time)) {
+    return undefined
+  }
+
+  return new Date(time - 1).toISOString().replace('Z', '+0000')
 }

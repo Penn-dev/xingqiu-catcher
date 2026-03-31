@@ -17,7 +17,7 @@ import {
 import { buildIndexHtml, buildLocalizedArticleHtmlDocument, buildPostHtmlDocument, siteStyles } from './html-writer.js'
 import { refreshLibraryHome } from './library-home.js'
 import { buildSearchIndex } from './search-index.js'
-import { buildGroupSiteExport, resolveGroupSiteMetadata } from './site-metadata.js'
+import { buildGroupSiteExport, resolveGroupSiteMetadata, type GroupSiteMetadataOverrides } from './site-metadata.js'
 import { createZsxqClient } from './zsxq-client.js'
 
 type TopicFetcher = ReturnType<typeof createZsxqClient>['fetchTopicDetail']
@@ -29,10 +29,11 @@ export function createJobRunner(
   fetchInlineArticleMarkdown: ArticleFetcher = createZsxqClient(config).fetchInlineArticleMarkdown,
 ) {
   const jobs = new Map<string, JobSnapshot>()
-  const siteMetadata = resolveGroupSiteMetadata(config)
+  type JobStartOptions = GroupSiteMetadataOverrides
 
-  async function start(topics: ImportedTopic[]): Promise<string> {
+  async function start(topics: ImportedTopic[], options: JobStartOptions = {}): Promise<string> {
     const jobId = randomUUID()
+    const siteMetadata = resolveGroupSiteMetadata(config, options)
     const outputDir = path.join(config.outputDir, siteMetadata.groupId)
     const snapshot: JobSnapshot = {
       jobId,
@@ -47,7 +48,7 @@ export function createJobRunner(
     }
 
     jobs.set(jobId, snapshot)
-    void run(jobId, topics)
+    void run(jobId, topics, siteMetadata)
     return jobId
   }
 
@@ -55,7 +56,7 @@ export function createJobRunner(
     return jobs.get(jobId)
   }
 
-  async function run(jobId: string, topics: ImportedTopic[]): Promise<void> {
+  async function run(jobId: string, topics: ImportedTopic[], siteMetadata: ReturnType<typeof resolveGroupSiteMetadata>): Promise<void> {
     const snapshot = jobs.get(jobId)
     if (!snapshot) {
       return
@@ -77,7 +78,7 @@ export function createJobRunner(
       const limit = pLimit(config.zsxq.concurrency)
       const orderedResults = topics.map((topic) =>
         limit(async () => {
-          const result = await processTopic(topic)
+          const result = await processTopic(topic, siteMetadata)
           snapshot.results = [...snapshot.results, result]
           snapshot.completed += 1
           if (result.status === 'success') {
@@ -92,7 +93,7 @@ export function createJobRunner(
       const resolved = await Promise.all(orderedResults)
       snapshot.results = resolved
 
-      await writeIndexes(snapshot.outputDir, resolved)
+      await writeIndexes(snapshot.outputDir, resolved, siteMetadata)
 
       snapshot.status = snapshot.failed > 0 ? 'failed' : 'success'
       snapshot.endedAt = new Date().toISOString()
@@ -103,7 +104,7 @@ export function createJobRunner(
     }
   }
 
-  async function processTopic(topic: ImportedTopic): Promise<DownloadResult> {
+  async function processTopic(topic: ImportedTopic, siteMetadata: ReturnType<typeof resolveGroupSiteMetadata>): Promise<DownloadResult> {
     try {
       const topicRecord = topic.prefetchedTopic
         ? normalizePrefetchedTopic(topic.prefetchedTopic, topic.topicId)
@@ -112,8 +113,8 @@ export function createJobRunner(
       if (articleSourceUrl && topicRecord.talk?.article && !topicRecord.talk.article.markdown) {
         topicRecord.talk.article.markdown = await fetchInlineArticleMarkdown(articleSourceUrl)
       }
-      let document = buildMarkdownDocument(topicRecord, topic, config.zsxq.groupId)
-      const referencedArticles = await fetchReferencedArticles(document.bodyMarkdown, document.topicId)
+      let document = buildMarkdownDocument(topicRecord, topic, siteMetadata.groupId)
+      const referencedArticles = await fetchReferencedArticles(document.bodyMarkdown, document.topicId, siteMetadata.groupId)
       if (referencedArticles.length > 0) {
         document = localizeReferencedArticles(document, referencedArticles)
       }
@@ -167,7 +168,11 @@ export function createJobRunner(
     }
   }
 
-  async function fetchReferencedArticles(markdown: string, topicId: string): Promise<LocalizedArticleReference[]> {
+  async function fetchReferencedArticles(
+    markdown: string,
+    topicId: string,
+    groupId: string,
+  ): Promise<LocalizedArticleReference[]> {
     const urls = extractReferencedArticleUrls(markdown)
     const localized: LocalizedArticleReference[] = []
 
@@ -185,14 +190,18 @@ export function createJobRunner(
         markdown: articleMarkdown,
         markdownPath: `./posts/linked-articles/${topicId}_${articleId}.html`,
         htmlPath: `./linked-articles/${topicId}_${articleId}.html`,
-        relativePath: path.posix.join(config.zsxq.groupId ?? 'unknown-group', 'posts', 'linked-articles', `${topicId}_${articleId}.html`),
+        relativePath: path.posix.join(groupId, 'posts', 'linked-articles', `${topicId}_${articleId}.html`),
       })
     }
 
     return localized
   }
 
-  async function writeIndexes(outputDir: string, results: DownloadResult[]): Promise<void> {
+  async function writeIndexes(
+    outputDir: string,
+    results: DownloadResult[],
+    siteMetadata: ReturnType<typeof resolveGroupSiteMetadata>,
+  ): Promise<void> {
     const indexMarkdown = buildIndexMarkdown(siteMetadata.groupName, results)
     const searchIndex = buildSearchIndex(results)
     const indexHtml = buildIndexHtml(siteMetadata, results, searchIndex)

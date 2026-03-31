@@ -5,6 +5,12 @@ import path from 'node:path'
 import request from 'supertest'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+vi.mock('node:child_process', () => ({
+  exec: vi.fn(() => {
+    throw new Error('open failed')
+  }),
+}))
+
 import { createApp } from '../server/create-app.js'
 import type { RuntimeConfig } from '../server/config.js'
 import { createLoginSyncService } from '../server/services/login-sync.js'
@@ -53,7 +59,7 @@ describe('createApp integration', () => {
       zsxq: {
         accessToken: 'token',
         sessionId: 'session',
-        groupId: 'group-1',
+        groupId: '1',
         apiBaseUrl: 'https://api.zsxq.com/v2',
         requestDelayMs: 0,
         concurrency: 1,
@@ -86,7 +92,7 @@ describe('createApp integration', () => {
     expect(status.body.status).toBe('success')
     expect(status.body.successful).toBe(1)
 
-    const groupDir = path.join(tempDir, 'group-1')
+    const groupDir = path.join(tempDir, '1')
     const files = await fs.readdir(groupDir)
     expect(files).toContain('index.md')
     expect(files).toContain('index.json')
@@ -97,6 +103,136 @@ describe('createApp integration', () => {
     const postsDir = path.join(groupDir, 'posts')
     const postFiles = await fs.readdir(postsDir)
     expect(postFiles.some((file) => file.endsWith('_123456789.html'))).toBe(true)
+  })
+
+  it('syncs a group directly and exports with overridden group metadata', async () => {
+    global.fetch = vi.fn<typeof fetch>(async (input) => {
+      const url = String(input)
+
+      if (url.includes('/groups/42/topics')) {
+        if (url.includes('end_time=')) {
+          return new Response(
+            JSON.stringify({
+              resp_data: {
+                topics: [],
+              },
+            }),
+            {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' },
+            },
+          )
+        }
+
+        return new Response(
+          JSON.stringify({
+            resp_data: {
+              topics: [
+                {
+                  topic_id: '101',
+                  title: 'Synced topic',
+                  create_time: '2026-03-30T10:00:00.000Z',
+                  talk: {
+                    text: 'Synced body',
+                    owner: { name: 'Sync Author' },
+                  },
+                },
+              ],
+            },
+          }),
+          {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          },
+        )
+      }
+
+      throw new Error(`unexpected fetch url: ${url}`)
+    })
+
+    const config: RuntimeConfig = {
+      port: 8787,
+      outputDir: tempDir,
+      zsxq: {
+        accessToken: 'token',
+        sessionId: 'session',
+        groupId: '42',
+        apiBaseUrl: 'https://api.zsxq.com/v2',
+        requestDelayMs: 0,
+        concurrency: 1,
+      },
+    }
+
+    const app = createApp(config)
+
+    const syncResponse = await request(app)
+      .post('/api/groups/42/sync')
+      .send({ groupName: 'Synced Group', groupDescription: 'Synced description' })
+
+    expect(syncResponse.status).toBe(202)
+    expect(syncResponse.body.jobId).toEqual(expect.any(String))
+
+    const jobId = syncResponse.body.jobId as string
+    let status = await request(app).get(`/api/jobs/${jobId}`)
+
+    for (let attempt = 0; attempt < 20 && ['queued', 'running'].includes(status.body.status); attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      status = await request(app).get(`/api/jobs/${jobId}`)
+    }
+
+    expect(status.body.status).toBe('success')
+
+    const sitePath = path.join(tempDir, '42', 'site.json')
+    const indexPath = path.join(tempDir, '42', 'index.html')
+    const siteJson = JSON.parse(await fs.readFile(sitePath, 'utf8'))
+    const indexHtml = await fs.readFile(indexPath, 'utf8')
+
+    expect(siteJson.groupId).toBe('42')
+    expect(siteJson.groupName).toBe('Synced Group')
+    expect(siteJson.groupDescription).toBe('Synced description')
+    expect(indexHtml).toContain('Synced Group')
+  })
+
+  it('rejects an invalid sync group id before starting a job', async () => {
+    const config: RuntimeConfig = {
+      port: 8787,
+      outputDir: tempDir,
+      zsxq: {
+        accessToken: 'token',
+        sessionId: 'session',
+        groupId: '42',
+        apiBaseUrl: 'https://api.zsxq.com/v2',
+        requestDelayMs: 0,
+        concurrency: 1,
+      },
+    }
+
+    const app = createApp(config)
+    const response = await request(app).post('/api/groups/abc/sync').send({ groupName: 'Invalid' })
+
+    expect(response.status).toBe(400)
+    expect(response.body.message).toContain('groupId')
+  })
+
+  it('returns a JSON error when open-file helper fails internally', async () => {
+    const config: RuntimeConfig = {
+      port: 8787,
+      outputDir: tempDir,
+      zsxq: {
+        accessToken: 'token',
+        sessionId: 'session',
+        groupId: '1',
+        apiBaseUrl: 'https://api.zsxq.com/v2',
+        requestDelayMs: 0,
+        concurrency: 1,
+      },
+    }
+
+    const app = createApp(config)
+    const response = await request(app).post('/api/open-file').send({ path: tempDir, selectFile: true })
+
+    expect(response.status).toBe(500)
+    expect(response.body.message).toContain('open failed')
   })
 
   it('expands topic-list URL arrays into merged and deduped topics during import', async () => {
@@ -242,7 +378,7 @@ describe('createApp integration', () => {
       zsxq: {
         accessToken: 'token',
         sessionId: 'session',
-        groupId: 'group-1',
+        groupId: '1',
         apiBaseUrl: 'https://api.zsxq.com/v2',
         requestDelayMs: 0,
         concurrency: 1,
@@ -265,7 +401,7 @@ describe('createApp integration', () => {
           resp_data: {
             groups: [
               {
-                group_id: 'group-1',
+                group_id: '1',
                 name: 'Joined group',
                 role: 'member',
                 description: 'A',
@@ -273,14 +409,14 @@ describe('createApp integration', () => {
                 latest_topic_time: '2026-03-31T10:00:00.000Z',
               },
               {
-                group_id: 'group-2',
+                group_id: '2',
                 name: 'Managed group',
                 role: 'admin',
                 description: 'B',
                 topic_count: 4,
               },
               {
-                group_id: 'group-3',
+                group_id: '3',
                 name: 'Undownloaded group',
                 role: 'member',
                 description: 'C',
@@ -288,7 +424,7 @@ describe('createApp integration', () => {
                 latest_topic_time: '2026-03-31T11:00:00.000Z',
               },
               {
-                group_id: 'group-4',
+                group_id: '4',
                 name: 'Time only group',
                 role: 'member',
                 description: 'D',
@@ -304,17 +440,17 @@ describe('createApp integration', () => {
       ),
     )
 
-    await writeLocalExport(tempDir, 'group-1', {
+    await writeLocalExport(tempDir, '1', {
       total: 2,
       exportedAt: '2026-03-31T10:00:00.000Z',
       searchIndexTimes: ['2026-03-31T09:00:00.000Z', '2026-03-31T10:00:00.000Z'],
     })
-    await writeLocalExport(tempDir, 'group-2', {
+    await writeLocalExport(tempDir, '2', {
       total: 4,
       exportedAt: '2026-03-31T10:00:00.000Z',
       searchIndexTimes: ['2026-03-31T07:00:00.000Z', '2026-03-31T08:00:00.000Z', '2026-03-31T09:00:00.000Z', '2026-03-31T10:00:00.000Z'],
     })
-    await writeLocalExport(tempDir, 'group-4', {
+    await writeLocalExport(tempDir, '4', {
       total: 2,
       exportedAt: '2026-03-31T10:00:00.000Z',
       searchIndexTimes: ['2026-03-31T09:00:00.000Z', '2026-03-31T10:00:00.000Z'],
@@ -326,7 +462,7 @@ describe('createApp integration', () => {
       zsxq: {
         accessToken: 'token',
         sessionId: 'session',
-        groupId: 'group-1',
+        groupId: '1',
         apiBaseUrl: 'https://api.zsxq.com/v2',
         requestDelayMs: 0,
         concurrency: 1,
@@ -339,7 +475,7 @@ describe('createApp integration', () => {
     expect(response.status).toBe(200)
     expect(response.body.joined).toHaveLength(3)
     expect(response.body.joined[0]).toMatchObject({
-      groupId: 'group-1',
+      groupId: '1',
       state: '已最新',
       localTopicCount: 2,
       remoteTopicCount: 2,
@@ -347,14 +483,14 @@ describe('createApp integration', () => {
       remoteLatestTime: '2026-03-31T10:00:00.000Z',
     })
     expect(response.body.joined[1]).toMatchObject({
-      groupId: 'group-3',
+      groupId: '3',
       state: '未下载',
       localTopicCount: 0,
       remoteTopicCount: 1,
       remoteLatestTime: '2026-03-31T11:00:00.000Z',
     })
     expect(response.body.joined[2]).toMatchObject({
-      groupId: 'group-4',
+      groupId: '4',
       state: '已最新',
       localTopicCount: 2,
       localLatestTime: '2026-03-31T10:00:00.000Z',
@@ -363,7 +499,7 @@ describe('createApp integration', () => {
     expect(response.body.joined[2].remoteTopicCount).toBeUndefined()
     expect(response.body.managed).toHaveLength(1)
     expect(response.body.managed[0]).toMatchObject({
-      groupId: 'group-2',
+      groupId: '2',
       state: '已下载',
       localTopicCount: 4,
       remoteTopicCount: 4,
@@ -407,13 +543,13 @@ function buildConfig(outputDir: string): RuntimeConfig {
     port: 8787,
     outputDir,
     zsxq: {
-      accessToken: 'token',
-      sessionId: 'session',
-      groupId: 'group-1',
-      apiBaseUrl: 'https://api.zsxq.com/v2',
-      requestDelayMs: 0,
-      concurrency: 1,
-    },
+        accessToken: 'token',
+        sessionId: 'session',
+        groupId: '1',
+        apiBaseUrl: 'https://api.zsxq.com/v2',
+        requestDelayMs: 0,
+        concurrency: 1,
+      },
   }
 }
 
