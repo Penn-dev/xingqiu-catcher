@@ -1,3 +1,4 @@
+import { AUTOMATION_CONSOLE_API } from '../shared/contracts.js'
 import type {
   AuthSessionResponse,
   AuthStatusResponse,
@@ -61,10 +62,10 @@ function isNotFound(error: unknown): error is ApiError {
 
 export async function fetchGroupCards(): Promise<GroupStatusResponse> {
   try {
-    return await requestJson<GroupStatusResponse>('/api/groups/status')
+    return await requestJson<GroupStatusResponse>(AUTOMATION_CONSOLE_API.groupsStatus)
   } catch (error) {
     if (isNotFound(error)) {
-      const legacy = await requestJson<GroupDiscoveryResponse>('/api/groups')
+      const legacy = await requestJson<GroupDiscoveryResponse>(AUTOMATION_CONSOLE_API.groups)
       return normalizeLegacyGroupResponse(legacy)
     }
 
@@ -73,25 +74,25 @@ export async function fetchGroupCards(): Promise<GroupStatusResponse> {
 }
 
 export function fetchAuthStatus(): Promise<AuthStatusResponse> {
-  return requestJson<AuthStatusResponse>('/api/auth/status')
+  return requestJson<AuthStatusResponse>(AUTOMATION_CONSOLE_API.authStatus)
 }
 
 export function startAuthSession(): Promise<AuthSessionResponse> {
-  return requestJson<AuthSessionResponse>('/api/auth/session', {
+  return requestJson<AuthSessionResponse>(AUTOMATION_CONSOLE_API.authSession, {
     method: 'POST',
     body: JSON.stringify({}),
   })
 }
 
 export function fetchAuthSession(sessionId: string): Promise<AuthSessionResponse> {
-  return requestJson<AuthSessionResponse>(`/api/auth/session/${sessionId}`)
+  return requestJson<AuthSessionResponse>(AUTOMATION_CONSOLE_API.authSessionById(sessionId))
 }
 
 export function syncGroup(
   groupId: string,
   payload: { groupName?: string; groupDescription?: string } = {},
 ): Promise<GroupSyncResponse> {
-  return requestJson<GroupSyncResponse>(`/api/groups/${encodeURIComponent(groupId)}/sync`, {
+  return requestJson<GroupSyncResponse>(AUTOMATION_CONSOLE_API.groupSync(groupId), {
     method: 'POST',
     body: JSON.stringify({
       groupName: payload.groupName,
@@ -115,15 +116,15 @@ export function startDownload(topics: ImportTopicsResponse['topics']): Promise<S
 }
 
 export function fetchJob(jobId: string): Promise<JobSnapshot> {
-  return requestJson<JobSnapshot>(`/api/jobs/${jobId}`)
+  return requestJson<JobSnapshot>(AUTOMATION_CONSOLE_API.job(jobId))
 }
 
 export function openOutputDirectory(): Promise<void> {
-  return requestJson<void>('/api/open-output', { method: 'POST' })
+  return requestJson<void>(AUTOMATION_CONSOLE_API.openOutput, { method: 'POST' })
 }
 
 export function openFileTarget(targetPath: string, selectFile = true): Promise<void> {
-  return requestJson<void>('/api/open-file', {
+  return requestJson<void>(AUTOMATION_CONSOLE_API.openFile, {
     method: 'POST',
     body: JSON.stringify({ path: targetPath, selectFile }),
   })

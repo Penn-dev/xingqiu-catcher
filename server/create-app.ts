@@ -14,7 +14,7 @@ import { normalizeImportedTopics, extractGroupTopicsApiUrls, GROUP_TOPICS_URL_MA
 import { createJobRunner } from './services/job-runner.js'
 import { createLoginSyncService, type LoginSyncService } from './services/login-sync.js'
 import { createZsxqClient } from './services/zsxq-client.js'
-import type { ImportedTopic } from '../shared/contracts.js'
+import { AUTOMATION_CONSOLE_API, type ImportedTopic } from '../shared/contracts.js'
 
 const openExec = promisify(exec)
 const prefetchedTopicSchema = z.object({
@@ -193,7 +193,7 @@ export function createApp(config: RuntimeConfig = readConfig(), options: CreateA
     response.status(202).json({ jobId })
   }))
 
-  app.post('/api/groups/:groupId/sync', async (request, response, next) => {
+  app.post(AUTOMATION_CONSOLE_API.groupSyncPattern, async (request, response, next) => {
     try {
       const paramsSchema = z.object({
         groupId: z.string().regex(/^\d+$/, 'groupId must contain digits only'),
@@ -218,7 +218,7 @@ export function createApp(config: RuntimeConfig = readConfig(), options: CreateA
     }
   })
 
-  app.get('/api/jobs/:jobId', (request, response) => {
+  app.get(AUTOMATION_CONSOLE_API.jobPattern, (request, response) => {
     const snapshot = jobRunner.get(request.params.jobId)
     if (!snapshot) {
       response.status(404).json({ message: '未找到任务。' })
@@ -228,12 +228,12 @@ export function createApp(config: RuntimeConfig = readConfig(), options: CreateA
     response.json(snapshot)
   })
 
-  app.post('/api/open-output', asyncHandler(async (_request, response) => {
+  app.post(AUTOMATION_CONSOLE_API.openOutput, asyncHandler(async (_request, response) => {
     await openDirectory(config.outputDir)
     response.status(204).send()
   }))
 
-  app.post('/api/open-file', asyncHandler(async (request, response) => {
+  app.post(AUTOMATION_CONSOLE_API.openFile, asyncHandler(async (request, response) => {
     const bodySchema = z.object({
       path: z.string().min(1),
       selectFile: z.boolean().optional().default(true),
@@ -244,7 +244,7 @@ export function createApp(config: RuntimeConfig = readConfig(), options: CreateA
     response.status(204).send()
   }))
 
-  app.get('/api/auth/status', async (_request, response, next) => {
+  app.get(AUTOMATION_CONSOLE_API.authStatus, async (_request, response, next) => {
     try {
       response.json(await loginSyncService.getAuthStatus())
     } catch (error) {
@@ -252,7 +252,7 @@ export function createApp(config: RuntimeConfig = readConfig(), options: CreateA
     }
   })
 
-  app.get('/api/groups', async (_request, response, next) => {
+  app.get(AUTOMATION_CONSOLE_API.groups, async (_request, response, next) => {
     try {
       response.json(await groupDiscoveryService.listGroups())
     } catch (error) {
@@ -260,7 +260,7 @@ export function createApp(config: RuntimeConfig = readConfig(), options: CreateA
     }
   })
 
-  app.get('/api/groups/status', async (_request, response, next) => {
+  app.get(AUTOMATION_CONSOLE_API.groupsStatus, async (_request, response, next) => {
     try {
       const groups = await groupDiscoveryService.listGroups()
       response.json(await groupStatusService.buildGroupStatusResponse(groups))
@@ -269,7 +269,7 @@ export function createApp(config: RuntimeConfig = readConfig(), options: CreateA
     }
   })
 
-  app.post('/api/auth/session', async (_request, response, next) => {
+  app.post(AUTOMATION_CONSOLE_API.authSession, async (_request, response, next) => {
     try {
       const session = loginSyncService.createSession()
       setTimeout(() => {
@@ -281,7 +281,7 @@ export function createApp(config: RuntimeConfig = readConfig(), options: CreateA
     }
   })
 
-  app.get('/api/auth/session/:sessionId', async (request, response, next) => {
+  app.get(AUTOMATION_CONSOLE_API.authSessionPattern, async (request, response, next) => {
     try {
       const session = loginSyncService.getSession(request.params.sessionId)
       if (!session) {

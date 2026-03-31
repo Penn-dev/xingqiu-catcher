@@ -206,3 +206,20 @@ export type GroupStatusResponse = {
 export type GroupSyncResponse = {
   jobId: string
 }
+
+export const AUTOMATION_CONSOLE_API = {
+  authStatus: '/api/auth/status',
+  authSession: '/api/auth/session',
+  authSessionPattern: '/api/auth/session/:sessionId',
+  authSessionById: (sessionId: string) => `/api/auth/session/${encodeURIComponent(sessionId)}`,
+  groups: '/api/groups',
+  groupsStatus: '/api/groups/status',
+  groupSyncPattern: '/api/groups/:groupId/sync',
+  groupSync: (groupId: string) => `/api/groups/${encodeURIComponent(groupId)}/sync`,
+  jobPattern: '/api/jobs/:jobId',
+  job: (jobId: string) => `/api/jobs/${encodeURIComponent(jobId)}`,
+  openOutput: '/api/open-output',
+  openFile: '/api/open-file',
+} as const
+
+export const PLANNED_PACKAGING_TARGETS = ['桌面应用（Tauri）', 'Codex Skill 封装'] as const
