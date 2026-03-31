@@ -105,13 +105,13 @@ const prefetchedTopicSchema = z.object({
 
 type CreateAppOptions = {
   loginSyncService?: LoginSyncService
+  groupSyncRetryDelayMs?: number
 }
 
 export function createApp(config: RuntimeConfig = readConfig(), options: CreateAppOptions = {}) {
   const app = express()
   const jobRunner = createJobRunner(config)
   const zsxqClient = createZsxqClient(config)
-  const groupSyncService = createGroupSyncService(buildGroupTopicPageFetcher(config, zsxqClient))
   const groupDiscoveryService = createGroupDiscoveryService(config)
   const groupStatusService = createGroupStatusService(config.outputDir)
   const appSettingsDefaults = config.appSettings ?? {
@@ -135,6 +135,10 @@ export function createApp(config: RuntimeConfig = readConfig(), options: CreateA
         config.zsxq.sessionId = credentials.sessionId
       },
     })
+  const groupSyncService = createGroupSyncService(buildGroupTopicPageFetcher(config, zsxqClient), {
+    readSettings: () => appSettingsService.read(),
+    retryDelayMs: options.groupSyncRetryDelayMs,
+  })
 
   app.use(cors())
   app.use(express.json({ limit: '5mb' }))

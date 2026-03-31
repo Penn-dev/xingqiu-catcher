@@ -51,4 +51,80 @@ describe('group sync service', () => {
 
     await expect(service.fetchAllTopics('group-1')).rejects.toThrow('分页超过安全上限')
   })
+
+  it('retries failed sync attempts using the configured retry count', async () => {
+    const fetchTopicPage = vi
+      .fn<
+        (groupId: string, cursor?: string) => Promise<{
+          topics: ImportedTopic[]
+          nextCursor?: string
+        }>
+      >()
+      .mockRejectedValueOnce(new Error('temporary upstream failure'))
+      .mockResolvedValueOnce({
+        topics: [{ topicId: 'retry-topic', titleHint: 'Recovered' }],
+      })
+
+    const service = createGroupSyncService(fetchTopicPage, {
+      readSettings: async () => ({
+        maxConcurrentGroups: 2,
+        autoRetryCount: 1,
+      }),
+      retryDelayMs: 0,
+    })
+
+    const topics = await service.fetchAllTopics('group-retry')
+
+    expect(fetchTopicPage).toHaveBeenCalledTimes(2)
+    expect(topics.map((topic) => topic.topicId)).toEqual(['retry-topic'])
+  })
+
+  it('limits concurrent group syncs using the configured max concurrency', async () => {
+    const resolvers: Array<() => void> = []
+    let inFlight = 0
+    let maxObserved = 0
+
+    const fetchTopicPage = vi.fn<
+      (groupId: string, cursor?: string) => Promise<{
+        topics: ImportedTopic[]
+        nextCursor?: string
+      }>
+    >(async (groupId) => {
+      inFlight += 1
+      maxObserved = Math.max(maxObserved, inFlight)
+
+      await new Promise<void>((resolve) => {
+        resolvers.push(resolve)
+      })
+
+      inFlight -= 1
+      return {
+        topics: [{ topicId: `${groupId}-topic`, titleHint: groupId }],
+      }
+    })
+
+    const service = createGroupSyncService(fetchTopicPage, {
+      readSettings: async () => ({
+        maxConcurrentGroups: 1,
+        autoRetryCount: 0,
+      }),
+      retryDelayMs: 0,
+    })
+
+    const first = service.fetchAllTopics('group-a')
+    const second = service.fetchAllTopics('group-b')
+
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    expect(fetchTopicPage).toHaveBeenCalledTimes(1)
+
+    resolvers.shift()?.()
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    expect(fetchTopicPage).toHaveBeenCalledTimes(2)
+
+    resolvers.shift()?.()
+
+    await expect(first).resolves.toEqual([{ topicId: 'group-a-topic', titleHint: 'group-a' }])
+    await expect(second).resolves.toEqual([{ topicId: 'group-b-topic', titleHint: 'group-b' }])
+    expect(maxObserved).toBe(1)
+  })
 })

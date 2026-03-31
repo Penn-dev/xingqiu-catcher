@@ -560,6 +560,84 @@ describe('createApp integration', () => {
     expect(updateResponse.body.markdownOutputDir).toBe(path.join(tempDir, 'custom-md'))
     expect(updateResponse.body.htmlOutputDir).toBe(path.join(tempDir, 'custom-html'))
   })
+
+  it('uses updated retry settings when syncing a group', async () => {
+    let firstPageAttempts = 0
+
+    global.fetch = vi.fn<typeof fetch>(async (input) => {
+      const url = String(input)
+
+      if (url.includes('/groups/42/topics')) {
+        if (url.includes('end_time=')) {
+          return new Response(
+            JSON.stringify({
+              resp_data: {
+                topics: [],
+              },
+            }),
+            {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' },
+            },
+          )
+        }
+
+        firstPageAttempts += 1
+        if (firstPageAttempts === 1) {
+          return new Response(JSON.stringify({ message: 'temporary failure' }), {
+            status: 502,
+            headers: { 'Content-Type': 'application/json' },
+          })
+        }
+
+        return new Response(
+          JSON.stringify({
+            resp_data: {
+              topics: [
+                {
+                  topic_id: 'topic-1',
+                  title: 'Retried topic',
+                  create_time: '2026-03-31T10:00:00.000Z',
+                  talk: {
+                    text: 'Recovered after retry',
+                    owner: { name: 'Retry Author' },
+                  },
+                },
+              ],
+            },
+          }),
+          {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          },
+        )
+      }
+
+      throw new Error(`unexpected fetch url: ${url}`)
+    })
+
+    const app = createApp(buildConfig(tempDir), { groupSyncRetryDelayMs: 0 })
+
+    const settingsResponse = await request(app).post('/api/app-settings').send({
+      autoRetryCount: 1,
+    })
+    expect(settingsResponse.status).toBe(200)
+
+    const syncResponse = await request(app)
+      .post('/api/groups/42/sync')
+      .send({ groupName: 'Retry Group', groupDescription: 'Retry description' })
+
+    expect(syncResponse.status).toBe(202)
+    expect(firstPageAttempts).toBe(2)
+
+    let jobResponse = await request(app).get(`/api/jobs/${syncResponse.body.jobId as string}`)
+    for (let attempt = 0; attempt < 20 && ['queued', 'running'].includes(jobResponse.body.status); attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      jobResponse = await request(app).get(`/api/jobs/${syncResponse.body.jobId as string}`)
+    }
+
+    expect(jobResponse.body.status).toBe('success')
+  })
 })
 
 function buildConfig(outputDir: string): RuntimeConfig {
