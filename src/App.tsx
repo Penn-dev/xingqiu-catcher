@@ -3,6 +3,7 @@ import './App.css'
 
 import type { AppSettings, AuthSessionResponse, AuthStatusResponse, GroupStatusCard, GroupStatusResponse, JobSnapshot } from '../shared/contracts'
 import { ApiError, fetchAppSettings, fetchAuthSession, fetchAuthStatus, fetchGroupCards, fetchJob, openFileTarget, openOutputDirectory, saveAppSettings, startAuthSession, syncGroup } from './api'
+import { countGroupsByState, getBatchSyncTargets } from './group-board'
 import { countFinishedTasks, countRunningTasks, getLatestTask, getPollableJobIds, mergeGroupTaskSnapshot, upsertGroupTask, type GroupTaskItem } from './task-board'
 
 type GroupTab = 'joined' | 'managed'
@@ -176,6 +177,15 @@ function App() {
       })
       .sort((left, right) => compareGroupCards(left, right, groupSort))
   }, [activeTab, groupCards, groupSearch, groupSort])
+  const groupStateSummary = useMemo(() => countGroupsByState(visibleGroupCards), [visibleGroupCards])
+  const updatableBatchTargets = useMemo(
+    () => getBatchSyncTargets(visibleGroupCards, groupTasks, syncingGroupIds, 'updatable'),
+    [visibleGroupCards, groupTasks, syncingGroupIds],
+  )
+  const visibleBatchTargets = useMemo(
+    () => getBatchSyncTargets(visibleGroupCards, groupTasks, syncingGroupIds, 'visible'),
+    [visibleGroupCards, groupTasks, syncingGroupIds],
+  )
 
   const joinedCount = useMemo(() => groupCards.filter((card) => card.membership === 'joined').length, [groupCards])
   const managedCount = useMemo(() => groupCards.filter((card) => card.membership === 'managed').length, [groupCards])
@@ -242,9 +252,11 @@ function App() {
     }
   }
 
-  async function handleSyncGroup(card: GroupStatusCard) {
+  async function startGroupSync(card: GroupStatusCard, options: { suppressErrorToast?: boolean } = {}) {
     setSyncingGroupIds((current) => (current.includes(card.groupId) ? current : [...current, card.groupId]))
-    setErrorMessage(null)
+    if (!options.suppressErrorToast) {
+      setErrorMessage(null)
+    }
 
     try {
       const response = await syncGroup(card.groupId, {
@@ -263,11 +275,41 @@ function App() {
           }),
         )
       })
+      return true
     } catch (error) {
-      setErrorMessage(resolveErrorMessage(error, '启动星球抓取失败。'))
+      if (!options.suppressErrorToast) {
+        setErrorMessage(resolveErrorMessage(error, '启动星球抓取失败。'))
+      }
+      throw error
     } finally {
       setSyncingGroupIds((current) => current.filter((groupId) => groupId !== card.groupId))
     }
+  }
+
+  async function handleSyncGroup(card: GroupStatusCard) {
+    try {
+      await startGroupSync(card)
+    } catch {
+      // 单个星球启动失败时，错误文案已经在内部处理。
+    }
+  }
+
+  async function handleSyncBatch(cards: GroupStatusCard[], mode: 'updatable' | 'visible') {
+    if (cards.length === 0) {
+      return
+    }
+
+    setPendingAction(mode === 'updatable' ? 'batch-updatable' : 'batch-visible')
+    setErrorMessage(null)
+
+    const results = await Promise.allSettled(cards.map(async (card) => startGroupSync(card, { suppressErrorToast: true })))
+    const failedCount = results.filter((result) => result.status === 'rejected').length
+
+    if (failedCount > 0) {
+      setErrorMessage(`批量任务已启动 ${cards.length - failedCount} 个星球，${failedCount} 个启动失败。`)
+    }
+
+    setPendingAction(null)
   }
 
   async function handleOpenLocalHome(card: GroupStatusCard) {
@@ -346,6 +388,39 @@ function App() {
                   <option value="recentExport">按最近导出</option>
                 </select>
               </label>
+            </div>
+          </div>
+
+          <div className="list-actions">
+            <div className="list-actions__summary">
+              <InfoChip label="当前列表" value={`${groupStateSummary.total}`} tone="neutral" />
+              <InfoChip label="待抓取" value={`${groupStateSummary.pending}`} tone={groupStateSummary.pending > 0 ? 'warn' : 'neutral'} />
+              <InfoChip label="可更新" value={`${groupStateSummary.updatable}`} tone={groupStateSummary.updatable > 0 ? 'warn' : 'neutral'} />
+              <InfoChip label="已最新" value={`${groupStateSummary.latest}`} tone="good" />
+            </div>
+
+            <div className="list-actions__buttons">
+              <button
+                className="button button--ghost"
+                onClick={() => void refreshGroupCards()}
+                disabled={pendingAction === 'groups'}
+              >
+                {pendingAction === 'groups' ? '正在刷新...' : '刷新状态'}
+              </button>
+              <button
+                className="button button--ghost"
+                onClick={() => void handleSyncBatch(updatableBatchTargets, 'updatable')}
+                disabled={updatableBatchTargets.length === 0 || pendingAction === 'batch-updatable'}
+              >
+                {pendingAction === 'batch-updatable' ? '正在启动...' : `抓取可更新（${updatableBatchTargets.length}）`}
+              </button>
+              <button
+                className="button"
+                onClick={() => void handleSyncBatch(visibleBatchTargets, 'visible')}
+                disabled={visibleBatchTargets.length === 0 || pendingAction === 'batch-visible'}
+              >
+                {pendingAction === 'batch-visible' ? '正在启动...' : `抓取当前列表（${visibleBatchTargets.length}）`}
+              </button>
             </div>
           </div>
 

@@ -184,6 +184,26 @@
   margin: 1rem 0;
 }
 
+.list-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.9rem;
+  margin-top: 1rem;
+}
+
+.list-actions__summary,
+.list-actions__buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.65rem;
+}
+
+.list-actions__buttons .button {
+  box-shadow: none;
+}
+
 .tab {
   display: inline-flex;
   align-items: center;
@@ -528,5 +548,9 @@
 
   .hero-banner__actions {
     min-width: 0;
+  }
+
+  .list-actions {
+    align-items: stretch;
   }
 }
