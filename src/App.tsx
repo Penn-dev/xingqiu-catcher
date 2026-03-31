@@ -3,16 +3,10 @@ import './App.css'
 
 import type { AppSettings, AuthSessionResponse, AuthStatusResponse, GroupStatusCard, GroupStatusResponse, JobSnapshot } from '../shared/contracts'
 import { ApiError, fetchAppSettings, fetchAuthSession, fetchAuthStatus, fetchGroupCards, fetchJob, openFileTarget, openOutputDirectory, saveAppSettings, startAuthSession, syncGroup } from './api'
+import { countFinishedTasks, countRunningTasks, getLatestTask, getPollableJobIds, mergeGroupTaskSnapshot, upsertGroupTask, type GroupTaskItem } from './task-board'
 
 type GroupTab = 'joined' | 'managed'
 type GroupSort = 'priority' | 'name' | 'recentExport'
-
-type ActiveGroupTask = {
-  groupId: string
-  groupName: string
-  jobId: string
-  job: JobSnapshot | null
-}
 
 function App() {
   const [authStatus, setAuthStatus] = useState<AuthStatusResponse | null>(null)
@@ -23,7 +17,9 @@ function App() {
   const [activeTab, setActiveTab] = useState<GroupTab>('joined')
   const [groupSearch, setGroupSearch] = useState('')
   const [groupSort, setGroupSort] = useState<GroupSort>('priority')
-  const [activeGroupTask, setActiveGroupTask] = useState<ActiveGroupTask | null>(null)
+  const [groupTasks, setGroupTasks] = useState<GroupTaskItem[]>([])
+  const [syncingGroupIds, setSyncingGroupIds] = useState<string[]>([])
+  const [openingGroupIds, setOpeningGroupIds] = useState<string[]>([])
   const [pendingAction, setPendingAction] = useState<string | null>(null)
   const [errorMessage, setErrorMessage] = useState<string | null>(null)
 
@@ -88,12 +84,12 @@ function App() {
     [refreshAuthStatus, refreshGroupCards],
   )
 
-  const refreshActiveGroupJob = useCallback(
+  const refreshGroupJob = useCallback(
     async (jobId: string) => {
       try {
         const snapshot = await fetchJob(jobId)
         startTransition(() => {
-          setActiveGroupTask((current) => (current && current.jobId === jobId ? { ...current, job: snapshot } : current))
+          setGroupTasks((current) => mergeGroupTaskSnapshot(current, jobId, snapshot))
         })
 
         if (!['queued', 'running'].includes(snapshot.status)) {
@@ -144,26 +140,27 @@ function App() {
     }
   }, [authSession?.sessionId, authSession?.status, refreshAuthSession])
 
+  const pollableJobIds = useMemo(() => getPollableJobIds(groupTasks), [groupTasks])
+
   useEffect(() => {
-    const jobId = activeGroupTask?.jobId
-    const jobStatus = activeGroupTask?.job?.status
-    if (!jobId) {
+    if (pollableJobIds.length === 0) {
       return undefined
     }
 
-    if (jobStatus && !['queued', 'running'].includes(jobStatus)) {
-      return undefined
+    for (const jobId of pollableJobIds) {
+      void refreshGroupJob(jobId)
     }
 
-    void refreshActiveGroupJob(jobId)
     const timer = window.setInterval(() => {
-      void refreshActiveGroupJob(jobId)
+      for (const jobId of pollableJobIds) {
+        void refreshGroupJob(jobId)
+      }
     }, 1600)
 
     return () => {
       window.clearInterval(timer)
     }
-  }, [activeGroupTask?.jobId, activeGroupTask?.job?.status, refreshActiveGroupJob])
+  }, [pollableJobIds, refreshGroupJob])
 
   const visibleGroupCards = useMemo(() => {
     const query = groupSearch.trim().toLowerCase()
@@ -182,15 +179,19 @@ function App() {
 
   const joinedCount = useMemo(() => groupCards.filter((card) => card.membership === 'joined').length, [groupCards])
   const managedCount = useMemo(() => groupCards.filter((card) => card.membership === 'managed').length, [groupCards])
-  const taskSnapshot = activeGroupTask?.job
+  const latestTask = useMemo(() => getLatestTask(groupTasks), [groupTasks])
+  const latestSnapshot = latestTask?.job ?? null
+  const runningTaskCount = useMemo(() => countRunningTasks(groupTasks), [groupTasks])
+  const finishedTaskCount = useMemo(() => countFinishedTasks(groupTasks), [groupTasks])
   const recentSyncText = useMemo(
-    () => formatRecentSyncTime(authStatus, groupCardsUpdatedAt, taskSnapshot),
-    [authStatus, groupCardsUpdatedAt, taskSnapshot],
+    () => formatRecentSyncTime(authStatus, groupCardsUpdatedAt, latestSnapshot),
+    [authStatus, groupCardsUpdatedAt, latestSnapshot],
   )
-  const taskStatusText = taskSnapshot ? formatJobStatus(taskSnapshot.status) : '等待任务进度'
-  const taskStatusTone = taskSnapshot ? getJobTone(taskSnapshot.status) : 'neutral'
-  const progressPercent = taskSnapshot ? Math.round((taskSnapshot.completed / Math.max(taskSnapshot.total, 1)) * 100) : 0
-  const latestError = taskSnapshot?.error ?? findLatestFailedReason(taskSnapshot?.results ?? []) ?? '暂无错误'
+  const taskStatusText =
+    runningTaskCount > 0 ? `进行中 ${runningTaskCount} 个` : latestSnapshot ? formatJobStatus(latestSnapshot.status) : '等待任务进度'
+  const taskStatusTone = runningTaskCount > 0 ? 'neutral' : latestSnapshot ? getJobTone(latestSnapshot.status) : 'neutral'
+  const progressPercent = latestSnapshot ? Math.round((latestSnapshot.completed / Math.max(latestSnapshot.total, 1)) * 100) : 0
+  const latestError = latestSnapshot?.error ?? findLatestFailedReason(latestSnapshot?.results ?? []) ?? '暂无错误'
 
   async function handleLoginSync() {
     setPendingAction('auth')
@@ -242,7 +243,7 @@ function App() {
   }
 
   async function handleSyncGroup(card: GroupStatusCard) {
-    setPendingAction(`sync:${card.groupId}`)
+    setSyncingGroupIds((current) => (current.includes(card.groupId) ? current : [...current, card.groupId]))
     setErrorMessage(null)
 
     try {
@@ -252,17 +253,20 @@ function App() {
       })
 
       startTransition(() => {
-        setActiveGroupTask({
-          groupId: card.groupId,
-          groupName: card.name,
-          jobId: response.jobId,
-          job: null,
-        })
+        setGroupTasks((current) =>
+          upsertGroupTask(current, {
+            groupId: card.groupId,
+            groupName: card.name,
+            jobId: response.jobId,
+            job: null,
+            createdAt: new Date().toISOString(),
+          }),
+        )
       })
     } catch (error) {
       setErrorMessage(resolveErrorMessage(error, '启动星球抓取失败。'))
     } finally {
-      setPendingAction(null)
+      setSyncingGroupIds((current) => current.filter((groupId) => groupId !== card.groupId))
     }
   }
 
@@ -271,7 +275,7 @@ function App() {
       return
     }
 
-    setPendingAction(`open:${card.groupId}`)
+    setOpeningGroupIds((current) => (current.includes(card.groupId) ? current : [...current, card.groupId]))
     setErrorMessage(null)
 
     try {
@@ -279,7 +283,7 @@ function App() {
     } catch (error) {
       setErrorMessage(resolveErrorMessage(error, '打开本地主页失败。'))
     } finally {
-      setPendingAction(null)
+      setOpeningGroupIds((current) => current.filter((groupId) => groupId !== card.groupId))
     }
   }
 
@@ -330,7 +334,7 @@ function App() {
                   type="search"
                   value={groupSearch}
                   onChange={(event) => setGroupSearch(event.target.value)}
-                  placeholder="输入星球名称、简介或星球ID"
+                  placeholder="输入星球名称、简介或星球 ID"
                 />
               </label>
 
@@ -359,14 +363,11 @@ function App() {
               {visibleGroupCards.map((card) => {
                 const stateText = resolveGroupState(card)
                 const statusTone = getStateTone(stateText)
-                const isSyncing = pendingAction === `sync:${card.groupId}`
-                const isOpening = pendingAction === `open:${card.groupId}`
+                const isSyncing = syncingGroupIds.includes(card.groupId)
+                const isOpening = openingGroupIds.includes(card.groupId)
 
                 return (
-                  <article
-                    key={card.groupId}
-                    className={`group-card ${activeGroupTask?.groupId === card.groupId ? 'group-card--active' : ''}`}
-                  >
+                  <article key={card.groupId} className={`group-card ${isTrackedTaskGroup(groupTasks, card.groupId) ? 'group-card--active' : ''}`}>
                     <div className="group-card__top">
                       <div>
                         <h3>{card.name}</h3>
@@ -376,18 +377,18 @@ function App() {
                     </div>
 
                     <div className="group-card__meta">
-                      <MetaRow label="星球ID" value={card.groupId} />
+                      <MetaRow label="星球 ID" value={card.groupId} />
                       <MetaRow label="本地帖子数" value={formatCount(card.localTopicCount)} />
                       <MetaRow label="线上帖子数" value={formatCount(card.remoteTopicCount, true)} />
                       <MetaRow label="上次导出时间" value={formatDateTime(card.exportedAt ?? card.localLatestTime)} />
                     </div>
 
                     <div className="group-card__actions">
-                      <button className="button" onClick={() => void handleSyncGroup(card)} disabled={Boolean(isSyncing)}>
+                      <button className="button" onClick={() => void handleSyncGroup(card)} disabled={isSyncing}>
                         {isSyncing ? '抓取中...' : stateText === '未下载' ? '抓取' : '更新'}
                       </button>
                       {card.localHomePath ? (
-                        <button className="button button--ghost" onClick={() => void handleOpenLocalHome(card)} disabled={Boolean(isOpening)}>
+                        <button className="button button--ghost" onClick={() => void handleOpenLocalHome(card)} disabled={isOpening}>
                           {isOpening ? '正在打开...' : '打开本地主页'}
                         </button>
                       ) : (
@@ -526,43 +527,73 @@ function App() {
             <StatusPill label="任务状态" value={taskStatusText} tone={taskStatusTone} />
           </div>
 
-          {activeGroupTask ? (
+          {groupTasks.length > 0 ? (
             <>
               <div className="task-summary">
                 <div>
-                  <p>当前星球</p>
-                  <strong>{activeGroupTask.groupName}</strong>
-                  <span>星球ID：{activeGroupTask.groupId}</span>
-                  <span>任务编号：{activeGroupTask.jobId}</span>
+                  <p>最近任务</p>
+                  <strong>{latestTask?.groupName ?? '暂无任务'}</strong>
+                  <span>{latestTask ? `星球 ID：${latestTask.groupId}` : '等待新的抓取任务'}</span>
+                  <span>{latestTask ? `任务编号：${latestTask.jobId}` : '任务创建后会显示在这里'}</span>
                 </div>
 
                 <div className="task-summary__meta">
-                  <InfoChip label="完成进度" value={taskSnapshot ? `${taskSnapshot.completed}/${taskSnapshot.total}` : '等待中'} tone="neutral" />
-                  <InfoChip label="成功" value={taskSnapshot ? `${taskSnapshot.successful}` : '0'} tone="good" />
-                  <InfoChip label="失败" value={taskSnapshot ? `${taskSnapshot.failed}` : '0'} tone="warn" />
+                  <InfoChip label="进行中" value={`${runningTaskCount}`} tone="neutral" />
+                  <InfoChip label="已完成" value={`${finishedTaskCount}`} tone="good" />
+                  <InfoChip label="累计任务" value={`${groupTasks.length}`} tone="neutral" />
                 </div>
               </div>
 
-              <div className="progress-bar" aria-label="任务进度">
+              <div className="progress-bar" aria-label="最近任务进度">
                 <div className="progress-bar__fill" style={{ width: `${progressPercent}%` }} />
               </div>
 
               <div className="task-stats">
-                <StatCard label="开始时间" value={formatDateTime(taskSnapshot?.startedAt)} />
-                <StatCard label="结束时间" value={formatDateTime(taskSnapshot?.endedAt)} />
-                <StatCard label="导出目录" value={taskSnapshot?.outputDir ?? '等待任务返回'} />
+                <StatCard label="开始时间" value={formatDateTime(latestSnapshot?.startedAt)} />
+                <StatCard label="结束时间" value={formatDateTime(latestSnapshot?.endedAt)} />
+                <StatCard label="导出目录" value={latestSnapshot?.outputDir ?? '等待任务返回'} />
               </div>
 
               <section className="task-block">
-                <h3>最近错误</h3>
-                <p className={latestError === '暂无错误' ? 'task-muted' : 'task-error'}>{latestError}</p>
+                <h3>任务列表</h3>
+                <div className="task-list">
+                  {groupTasks.map((task) => {
+                    const snapshot = task.job
+                    const statusText = snapshot ? formatJobStatus(snapshot.status) : '等待排队'
+                    const statusTone = snapshot ? getJobTone(snapshot.status) : 'neutral'
+                    const progress = snapshot ? `${snapshot.completed}/${snapshot.total}` : '等待中'
+                    const latestTaskFailure = snapshot?.error ?? findLatestFailedReason(snapshot?.results ?? [])
+
+                    return (
+                      <article key={task.jobId} className="task-list__item">
+                        <div className="task-list__heading">
+                          <div>
+                            <strong>{task.groupName}</strong>
+                            <p>{`星球 ID：${task.groupId}`}</p>
+                          </div>
+                          <StatusPill label="状态" value={statusText} tone={statusTone} />
+                        </div>
+
+                        <div className="task-list__meta">
+                          <MetaRow label="任务编号" value={task.jobId} />
+                          <MetaRow label="进度" value={progress} />
+                          <MetaRow label="成功 / 失败" value={snapshot ? `${snapshot.successful} / ${snapshot.failed}` : '0 / 0'} />
+                        </div>
+
+                        <p className={`task-list__error ${latestTaskFailure ? 'task-list__error--warn' : ''}`}>
+                          {latestTaskFailure ?? '暂无错误'}
+                        </p>
+                      </article>
+                    )
+                  })}
+                </div>
               </section>
 
               <section className="task-block">
                 <h3>最近结果</h3>
-                {taskSnapshot?.results?.length ? (
+                {latestSnapshot?.results?.length ? (
                   <div className="result-list">
-                    {taskSnapshot.results.slice(-8).reverse().map((result) => (
+                    {latestSnapshot.results.slice(-8).reverse().map((result) => (
                       <article key={`${result.topicId}-${result.status}`} className="result-row">
                         <div>
                           <strong>{result.title ?? result.topicId}</strong>
@@ -576,9 +607,14 @@ function App() {
                   <EmptyState title="还没有结果" description="同步开始后，这里会显示每条结果和对应的错误。" compact />
                 )}
               </section>
+
+              <section className="task-block">
+                <h3>最近错误</h3>
+                <p className={latestError === '暂无错误' ? 'task-muted' : 'task-error'}>{latestError}</p>
+              </section>
             </>
           ) : (
-            <EmptyState title="暂无任务" description='点击任意星球的“抓取”或“更新”后，这里会显示任务进度。' />
+            <EmptyState title="暂无任务" description="点击任意星球的“抓取”或“更新”后，这里会显示所有并发任务的状态。" />
           )}
         </section>
       </main>
@@ -671,7 +707,7 @@ function toSortTime(value?: string): number {
 }
 
 function resolveGroupState(card: GroupStatusCard): string {
-  if (card.state === '未下载' || card.state === '已下载' || card.state === '可更新' || card.state === '已最新') {
+  if (['未下载', '已下载', '可更新', '已最新'].includes(card.state)) {
     return card.state
   }
 
@@ -803,6 +839,10 @@ function resolveErrorMessage(error: unknown, fallback: string): string {
 
 function isNotFound(error: unknown): error is ApiError {
   return error instanceof ApiError && error.status === 404
+}
+
+function isTrackedTaskGroup(tasks: GroupTaskItem[], groupId: string): boolean {
+  return tasks.some((task) => task.groupId === groupId && (!task.job || ['queued', 'running'].includes(task.job.status)))
 }
 
 export default App

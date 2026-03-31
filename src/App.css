@@ -352,6 +352,53 @@
   font-weight: 600;
 }
 
+.task-list {
+  display: grid;
+  gap: 0.75rem;
+}
+
+.task-list__item {
+  display: grid;
+  gap: 0.7rem;
+  padding: 0.85rem 0.95rem;
+  border-radius: 1rem;
+  background: rgba(255, 255, 255, 0.82);
+}
+
+.task-list__heading {
+  display: flex;
+  justify-content: space-between;
+  align-items: start;
+  gap: 0.75rem;
+}
+
+.task-list__heading strong {
+  display: block;
+  margin-bottom: 0.16rem;
+}
+
+.task-list__heading p {
+  margin: 0;
+  color: #5a635a;
+  font-size: 0.92rem;
+}
+
+.task-list__meta {
+  display: grid;
+  gap: 0.45rem;
+}
+
+.task-list__error {
+  margin: 0;
+  color: #5a635a;
+  word-break: break-word;
+}
+
+.task-list__error--warn {
+  color: #8f3d2f;
+  font-weight: 600;
+}
+
 .result-list {
   display: grid;
   gap: 0.7rem;
