@@ -22,11 +22,19 @@ import { createZsxqClient } from './zsxq-client.js'
 
 type TopicFetcher = ReturnType<typeof createZsxqClient>['fetchTopicDetail']
 type ArticleFetcher = ReturnType<typeof createZsxqClient>['fetchInlineArticleMarkdown']
+type OutputTargets = {
+  markdownOutputDir: string
+  htmlOutputDir: string
+}
+type CreateJobRunnerOptions = {
+  resolveOutputTargets?: () => Promise<OutputTargets>
+}
 
 export function createJobRunner(
   config: RuntimeConfig,
   fetchTopicDetail: TopicFetcher = createZsxqClient(config).fetchTopicDetail,
   fetchInlineArticleMarkdown: ArticleFetcher = createZsxqClient(config).fetchInlineArticleMarkdown,
+  options: CreateJobRunnerOptions = {},
 ) {
   const jobs = new Map<string, JobSnapshot>()
   type JobStartOptions = GroupSiteMetadataOverrides
@@ -34,7 +42,8 @@ export function createJobRunner(
   async function start(topics: ImportedTopic[], options: JobStartOptions = {}): Promise<string> {
     const jobId = randomUUID()
     const siteMetadata = resolveGroupSiteMetadata(config, options)
-    const outputDir = path.join(config.outputDir, siteMetadata.groupId)
+    const targets = await resolveOutputTargets()
+    const outputDir = path.join(targets.htmlOutputDir, siteMetadata.groupId)
     const snapshot: JobSnapshot = {
       jobId,
       status: 'queued',
@@ -48,7 +57,7 @@ export function createJobRunner(
     }
 
     jobs.set(jobId, snapshot)
-    void run(jobId, topics, siteMetadata)
+    void run(jobId, topics, siteMetadata, targets)
     return jobId
   }
 
@@ -56,7 +65,12 @@ export function createJobRunner(
     return jobs.get(jobId)
   }
 
-  async function run(jobId: string, topics: ImportedTopic[], siteMetadata: ReturnType<typeof resolveGroupSiteMetadata>): Promise<void> {
+  async function run(
+    jobId: string,
+    topics: ImportedTopic[],
+    siteMetadata: ReturnType<typeof resolveGroupSiteMetadata>,
+    targets: OutputTargets,
+  ): Promise<void> {
     const snapshot = jobs.get(jobId)
     if (!snapshot) {
       return
@@ -78,7 +92,7 @@ export function createJobRunner(
       const limit = pLimit(config.zsxq.concurrency)
       const orderedResults = topics.map((topic) =>
         limit(async () => {
-          const result = await processTopic(topic, siteMetadata)
+          const result = await processTopic(topic, siteMetadata, targets)
           snapshot.results = [...snapshot.results, result]
           snapshot.completed += 1
           if (result.status === 'success') {
@@ -93,7 +107,7 @@ export function createJobRunner(
       const resolved = await Promise.all(orderedResults)
       snapshot.results = resolved
 
-      await writeIndexes(snapshot.outputDir, resolved, siteMetadata)
+      await writeIndexes(resolved, siteMetadata, targets)
 
       snapshot.status = snapshot.failed > 0 ? 'failed' : 'success'
       snapshot.endedAt = new Date().toISOString()
@@ -104,7 +118,11 @@ export function createJobRunner(
     }
   }
 
-  async function processTopic(topic: ImportedTopic, siteMetadata: ReturnType<typeof resolveGroupSiteMetadata>): Promise<DownloadResult> {
+  async function processTopic(
+    topic: ImportedTopic,
+    siteMetadata: ReturnType<typeof resolveGroupSiteMetadata>,
+    targets: OutputTargets,
+  ): Promise<DownloadResult> {
     try {
       const topicRecord = topic.prefetchedTopic
         ? normalizePrefetchedTopic(topic.prefetchedTopic, topic.topicId)
@@ -118,9 +136,9 @@ export function createJobRunner(
       if (referencedArticles.length > 0) {
         document = localizeReferencedArticles(document, referencedArticles)
       }
-      const absolutePath = path.join(config.outputDir, document.relativePath)
+      const absolutePath = path.join(targets.markdownOutputDir, document.relativePath)
       const htmlDocument = buildPostHtmlDocument({ ...document, excerpt: '' }, siteMetadata)
-      const absoluteHtmlPath = path.join(config.outputDir, htmlDocument.relativePath)
+      const absoluteHtmlPath = path.join(targets.htmlOutputDir, htmlDocument.relativePath)
       const linkedArticleDocuments = referencedArticles.map((reference) =>
         buildLocalizedArticleHtmlDocument(
           {
@@ -136,11 +154,12 @@ export function createJobRunner(
         ),
       )
       await fs.mkdir(path.dirname(absoluteHtmlPath), { recursive: true })
+      await fs.mkdir(path.dirname(absolutePath), { recursive: true })
       await Promise.all([
         fs.writeFile(absolutePath, document.markdown, 'utf8'),
         fs.writeFile(absoluteHtmlPath, htmlDocument.html, 'utf8'),
         ...linkedArticleDocuments.map(async (articleDocument) => {
-          const articleAbsolutePath = path.join(config.outputDir, articleDocument.relativePath)
+          const articleAbsolutePath = path.join(targets.htmlOutputDir, articleDocument.relativePath)
           await fs.mkdir(path.dirname(articleAbsolutePath), { recursive: true })
           await fs.writeFile(articleAbsolutePath, articleDocument.html, 'utf8')
         }),
@@ -198,30 +217,42 @@ export function createJobRunner(
   }
 
   async function writeIndexes(
-    outputDir: string,
     results: DownloadResult[],
     siteMetadata: ReturnType<typeof resolveGroupSiteMetadata>,
+    targets: OutputTargets,
   ): Promise<void> {
+    const markdownOutputDir = path.join(targets.markdownOutputDir, siteMetadata.groupId)
+    const htmlOutputDir = path.join(targets.htmlOutputDir, siteMetadata.groupId)
     const indexMarkdown = buildIndexMarkdown(siteMetadata.groupName, results)
     const searchIndex = buildSearchIndex(results)
     const indexHtml = buildIndexHtml(siteMetadata, results, searchIndex)
     const siteExport = buildGroupSiteExport(siteMetadata, results)
-    const assetsDir = path.join(outputDir, 'assets')
+    const assetsDir = path.join(htmlOutputDir, 'assets')
     await fs.mkdir(assetsDir, { recursive: true })
+    await fs.mkdir(markdownOutputDir, { recursive: true })
     await Promise.all([
-      fs.writeFile(path.join(outputDir, 'index.md'), indexMarkdown, 'utf8'),
-      fs.writeFile(path.join(outputDir, 'index.json'), JSON.stringify(results, null, 2), 'utf8'),
-      fs.writeFile(path.join(outputDir, 'search-index.json'), JSON.stringify(searchIndex, null, 2), 'utf8'),
-      fs.writeFile(path.join(outputDir, 'site.json'), JSON.stringify(siteExport, null, 2), 'utf8'),
-      fs.writeFile(path.join(outputDir, 'index.html'), indexHtml, 'utf8'),
+      fs.writeFile(path.join(markdownOutputDir, 'index.md'), indexMarkdown, 'utf8'),
+      fs.writeFile(path.join(htmlOutputDir, 'index.json'), JSON.stringify(results, null, 2), 'utf8'),
+      fs.writeFile(path.join(htmlOutputDir, 'search-index.json'), JSON.stringify(searchIndex, null, 2), 'utf8'),
+      fs.writeFile(path.join(htmlOutputDir, 'site.json'), JSON.stringify(siteExport, null, 2), 'utf8'),
+      fs.writeFile(path.join(htmlOutputDir, 'index.html'), indexHtml, 'utf8'),
       fs.writeFile(path.join(assetsDir, 'styles.css'), siteStyles, 'utf8'),
     ])
-    await refreshLibraryHome(config.outputDir)
+    await refreshLibraryHome(targets.htmlOutputDir)
   }
 
   return {
     start,
     get,
+  }
+
+  async function resolveOutputTargets(): Promise<OutputTargets> {
+    return (
+      (await options.resolveOutputTargets?.()) ?? {
+        markdownOutputDir: config.appSettings?.markdownOutputDir ?? config.outputDir,
+        htmlOutputDir: config.appSettings?.htmlOutputDir ?? config.outputDir,
+      }
+    )
   }
 }
 

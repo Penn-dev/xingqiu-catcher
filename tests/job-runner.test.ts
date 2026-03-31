@@ -177,6 +177,76 @@ describe('job runner', () => {
     throw new Error('job did not finish in time')
   })
 
+  it('writes markdown and html outputs to independently configured directories', async () => {
+    const markdownRoot = path.join(tempDir, 'markdown-root')
+    const htmlRoot = path.join(tempDir, 'html-root')
+    const config: RuntimeConfig = {
+      port: 8787,
+      outputDir: tempDir,
+      zsxq: {
+        accessToken: 'token',
+        sessionId: 'session',
+        groupId: '456',
+        groupName: 'Split Group',
+        apiBaseUrl: 'https://api.zsxq.com/v2',
+        requestDelayMs: 0,
+        concurrency: 1,
+      },
+    }
+
+    const runner = createJobRunner(
+      config,
+      async () => {
+        throw new Error('should not fetch topic detail')
+      },
+      async () => '',
+      {
+        resolveOutputTargets: async () => ({
+          markdownOutputDir: markdownRoot,
+          htmlOutputDir: htmlRoot,
+        }),
+      },
+    )
+
+    const jobId = await runner.start([
+      {
+        topicId: 'topic-1',
+        prefetchedTopic: {
+          topic_id: 'topic-1',
+          title: 'Split output topic',
+          create_time: '2026-03-31T10:00:00.000Z',
+          talk: {
+            text: 'Split output body',
+            owner: { name: 'Split Author' },
+          },
+        },
+      },
+    ])
+
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+      const snapshot = runner.get(jobId)
+      if (snapshot && !['queued', 'running'].includes(snapshot.status)) {
+        expect(snapshot.status).toBe('success')
+        expect(snapshot.outputDir).toBe(path.join(htmlRoot, '456'))
+
+        const markdownGroupDir = path.join(markdownRoot, '456')
+        const htmlGroupDir = path.join(htmlRoot, '456')
+
+        await expect(fs.access(path.join(markdownGroupDir, '20260331_Split output topic.md'))).resolves.toBeUndefined()
+        await expect(fs.access(path.join(markdownGroupDir, 'index.md'))).resolves.toBeUndefined()
+        await expect(fs.access(path.join(htmlGroupDir, 'index.html'))).resolves.toBeUndefined()
+        await expect(fs.access(path.join(htmlGroupDir, 'site.json'))).resolves.toBeUndefined()
+        await expect(fs.access(path.join(htmlGroupDir, 'posts', '20260331_topic-1.html'))).resolves.toBeUndefined()
+        await expect(fs.access(path.join(htmlRoot, 'index.html'))).resolves.toBeUndefined()
+        return
+      }
+
+      await new Promise((resolve) => setTimeout(resolve, 10))
+    }
+
+    throw new Error('job did not finish in time')
+  })
+
   it('rejects unsafe group ids before writing output', async () => {
     const config: RuntimeConfig = {
       port: 8787,
