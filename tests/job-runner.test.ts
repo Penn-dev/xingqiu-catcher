@@ -1,0 +1,263 @@
+import fs from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
+
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+
+import type { RuntimeConfig } from '../server/config.js'
+import { createJobRunner } from '../server/services/job-runner.js'
+
+describe('job runner', () => {
+  let tempDir: string
+
+  beforeEach(async () => {
+    tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'xingqiu-job-runner-'))
+  })
+
+  afterEach(async () => {
+    await fs.rm(tempDir, { recursive: true, force: true })
+  })
+
+  it('writes site metadata and uses the group name on index pages', async () => {
+    const config = {
+      port: 8787,
+      outputDir: tempDir,
+      zsxq: {
+        accessToken: 'token',
+        sessionId: 'session',
+        groupId: '48884222841448',
+        groupName: '小七姐 Prompt 提示词',
+        groupDescription: '关于提示词、AI 工作流与知识整理的归档。',
+        apiBaseUrl: 'https://api.zsxq.com/v2',
+        requestDelayMs: 0,
+        concurrency: 1,
+      },
+    } as unknown as RuntimeConfig
+
+    const runner = createJobRunner(
+      config,
+      async () => {
+        throw new Error('should not fetch topic detail')
+      },
+      async () => '',
+    )
+
+    const jobId = await runner.start([
+      {
+        topicId: '4844528852881528',
+        titleHint: '手动引用文章测试',
+        createTimeHint: '2024-05-12T20:03:38.088+0800',
+        prefetchedTopic: {
+          topic_id: '4844528852881528',
+          topic_uid: '4844528852881528',
+          title: '手动引用文章测试',
+          type: 'solution',
+          create_time: '2024-05-12T20:03:38.088+0800',
+          solution: {
+            owner: { name: '无上' },
+            text: '正文内容',
+          },
+        },
+      },
+    ])
+
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+      const snapshot = runner.get(jobId)
+      if (snapshot && !['queued', 'running'].includes(snapshot.status)) {
+        expect(snapshot.status).toBe('success')
+
+        const sitePath = path.join(tempDir, '48884222841448', 'site.json')
+        const indexPath = path.join(tempDir, '48884222841448', 'index.html')
+        const searchIndexPath = path.join(tempDir, '48884222841448', 'search-index.json')
+        const libraryIndexPath = path.join(tempDir, 'index.html')
+        const groupsJsonPath = path.join(tempDir, 'groups.json')
+        const siteJson = JSON.parse(await fs.readFile(sitePath, 'utf8'))
+        const indexHtml = await fs.readFile(indexPath, 'utf8')
+        const searchIndex = JSON.parse(await fs.readFile(searchIndexPath, 'utf8'))
+        const libraryHtml = await fs.readFile(libraryIndexPath, 'utf8')
+        const groupsJson = JSON.parse(await fs.readFile(groupsJsonPath, 'utf8'))
+
+        expect(siteJson.groupName).toBe('小七姐 Prompt 提示词')
+        expect(siteJson.groupId).toBe('48884222841448')
+        expect(indexHtml).toContain('小七姐 Prompt 提示词')
+        expect(indexHtml).not.toContain('<h1>48884222841448</h1>')
+        expect(path.basename(snapshot.results[0]?.filePath ?? '')).toBe('20240512_手动引用文章测试.md')
+        expect(path.basename(snapshot.results[0]?.htmlFilePath ?? '')).toBe('20240512_4844528852881528.html')
+        expect(searchIndex).toHaveLength(1)
+        expect(libraryHtml).toContain('./48884222841448/index.html')
+        expect(groupsJson).toHaveLength(1)
+        expect(groupsJson[0].groupId).toBe('48884222841448')
+        expect(searchIndex[0]).toMatchObject({
+          topicId: '4844528852881528',
+          title: '手动引用文章测试',
+          author: '无上',
+          year: '2024',
+          topicType: 'solution',
+        })
+        return
+      }
+
+      await new Promise((resolve) => setTimeout(resolve, 10))
+    }
+
+    throw new Error('job did not finish in time')
+  })
+
+  it('localizes manually referenced article links into standalone local article pages', async () => {
+    const config: RuntimeConfig = {
+      port: 8787,
+      outputDir: tempDir,
+      zsxq: {
+        accessToken: 'token',
+        sessionId: 'session',
+        groupId: '48884222841448',
+        apiBaseUrl: 'https://api.zsxq.com/v2',
+        requestDelayMs: 0,
+        concurrency: 1,
+      },
+    }
+
+    const runner = createJobRunner(
+      config,
+      async () => {
+        throw new Error('should not fetch topic detail')
+      },
+      async (articleUrl) => {
+        if (articleUrl === 'https://articles.zsxq.com/id_manual123.html') {
+          return '## 被引用文章\n\n这是手动引用文章的正文。'
+        }
+
+        throw new Error(`unexpected article url: ${articleUrl}`)
+      },
+    )
+
+    const jobId = await runner.start([
+      {
+        topicId: '4844528852881528',
+        titleHint: '手动引用文章测试',
+        createTimeHint: '2024-05-12T20:03:38.088+0800',
+        prefetchedTopic: {
+          topic_id: '4844528852881528',
+          topic_uid: '4844528852881528',
+          title: '手动引用文章测试',
+          type: 'solution',
+          create_time: '2024-05-12T20:03:38.088+0800',
+          solution: {
+            owner: { name: '无上' },
+            text: '正文里引用了[Prompt 最佳实践](https://articles.zsxq.com/id_manual123.html)。',
+          },
+        },
+      },
+    ])
+
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+      const snapshot = runner.get(jobId)
+      if (snapshot && !['queued', 'running'].includes(snapshot.status)) {
+        expect(snapshot.status).toBe('success')
+        const htmlPath = snapshot.results[0]?.htmlFilePath
+        expect(htmlPath).toBeTruthy()
+        const html = await fs.readFile(htmlPath!, 'utf8')
+        const articlePath = path.join(
+          tempDir,
+          '48884222841448',
+          'posts',
+          'linked-articles',
+          '4844528852881528_id_manual123.html',
+        )
+        const articleHtml = await fs.readFile(articlePath, 'utf8')
+
+        expect(html).toContain('href="./linked-articles/4844528852881528_id_manual123.html"')
+        expect(html).not.toContain('这是手动引用文章的正文。')
+        expect(html).not.toContain('https://articles.zsxq.com/id_manual123.html')
+        expect(articleHtml).toContain('被引用文章')
+        expect(articleHtml).toContain('这是手动引用文章的正文。')
+        expect(articleHtml).toContain('返回原帖')
+        return
+      }
+
+      await new Promise((resolve) => setTimeout(resolve, 10))
+    }
+
+    throw new Error('job did not finish in time')
+  })
+
+  it('localizes talk article jumps into standalone local article pages instead of inlining them', async () => {
+    const config: RuntimeConfig = {
+      port: 8787,
+      outputDir: tempDir,
+      zsxq: {
+        accessToken: 'token',
+        sessionId: 'session',
+        groupId: '48884222841448',
+        apiBaseUrl: 'https://api.zsxq.com/v2',
+        requestDelayMs: 0,
+        concurrency: 1,
+      },
+    }
+
+    const runner = createJobRunner(
+      config,
+      async () => {
+        throw new Error('should not fetch topic detail')
+      },
+      async (articleUrl) => {
+        if (articleUrl === 'https://articles.zsxq.com/id_ai8zww0zjz8t.html') {
+          return '## Memory Work：让 AI 记住你是谁\n\n这是原文正文。'
+        }
+
+        throw new Error(`unexpected article url: ${articleUrl}`)
+      },
+    )
+
+    const jobId = await runner.start([
+      {
+        topicId: '45811514151842528',
+        titleHint: '贾维斯和 her',
+        createTimeHint: '2026-02-19T15:49:33.285+0800',
+        prefetchedTopic: {
+          topic_id: '45811514151842528',
+          topic_uid: '45811514151842528',
+          title: '贾维斯和 her',
+          type: 'talk',
+          create_time: '2026-02-19T15:49:33.285+0800',
+          talk: {
+            owner: { name: '小七姐' },
+            text: '这是摘要。',
+            article: {
+              article_url: 'https://articles.zsxq.com/id_ai8zww0zjz8t.html',
+              inline_article_url: 'https://articles.zsxq.com/inline_form/id_ai8zww0zjz8t.html',
+            },
+          },
+        },
+      },
+    ])
+
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+      const snapshot = runner.get(jobId)
+      if (snapshot && !['queued', 'running'].includes(snapshot.status)) {
+        expect(snapshot.status).toBe('success')
+        const htmlPath = snapshot.results[0]?.htmlFilePath
+        expect(htmlPath).toBeTruthy()
+        const html = await fs.readFile(htmlPath!, 'utf8')
+        const articlePath = path.join(
+          tempDir,
+          '48884222841448',
+          'posts',
+          'linked-articles',
+          '45811514151842528_id_ai8zww0zjz8t.html',
+        )
+        const articleHtml = await fs.readFile(articlePath, 'utf8')
+
+        expect(html).toContain('href="./linked-articles/45811514151842528_id_ai8zww0zjz8t.html"')
+        expect(html).not.toContain('这是原文正文。')
+        expect(html).not.toContain('class="article-linked-block"')
+        expect(articleHtml).toContain('这是原文正文。')
+        return
+      }
+
+      await new Promise((resolve) => setTimeout(resolve, 10))
+    }
+
+    throw new Error('job did not finish in time')
+  })
+})

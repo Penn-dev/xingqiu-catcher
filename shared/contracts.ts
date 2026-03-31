@@ -1,0 +1,168 @@
+export type TopicOwnerPayload = {
+  name?: string
+}
+
+export type TopicImageVariantPayload = {
+  url?: string
+  width?: number
+  height?: number
+  size?: number
+}
+
+export type TopicImagePayload = {
+  image_id?: string | number
+  type?: string
+  thumbnail?: TopicImageVariantPayload
+  large?: TopicImageVariantPayload
+  original?: TopicImageVariantPayload
+}
+
+export type TopicContentPayload = {
+  text?: string
+  owner?: TopicOwnerPayload
+  images?: TopicImagePayload[]
+  task_id?: string | number
+  task_uid?: string | number
+  article?: TopicArticlePayload
+}
+
+export type TopicArticlePayload = {
+  title?: string
+  article_id?: string | number
+  article_url?: string
+  inline_article_url?: string
+  markdown?: string
+}
+
+export type LocalizedArticleReference = {
+  url: string
+  articleId: string
+  title: string
+  markdown: string
+  markdownPath: string
+  htmlPath: string
+  relativePath: string
+}
+
+export type GroupSiteMetadata = {
+  groupId: string
+  groupName: string
+  groupDescription?: string
+}
+
+export type GroupSiteExport = GroupSiteMetadata & {
+  exportedAt: string
+  total: number
+  successful: number
+  failed: number
+}
+
+export type SearchIndexEntry = {
+  topicId: string
+  title: string
+  author: string
+  excerpt: string
+  publishTime: string
+  year: string
+  topicType: string
+  htmlPath: string
+}
+
+export type PrefetchedTopicPayload = {
+  topic_id?: string | number
+  topic_uid?: string | number
+  title?: string
+  type?: string
+  create_time?: string | number
+  talk?: TopicContentPayload
+  solution?: TopicContentPayload
+  task?: TopicContentPayload
+  question?: TopicContentPayload & {
+    questionee?: TopicOwnerPayload
+  }
+  answer?: TopicContentPayload
+  owner?: TopicOwnerPayload
+}
+
+export type ImportedTopic = {
+  topicId: string
+  url?: string
+  titleHint?: string
+  createTimeHint?: string
+  prefetchedTopic?: PrefetchedTopicPayload
+}
+
+export type InvalidImportItem = {
+  raw: string
+  reason: string
+}
+
+export type ImportTopicsResponse = {
+  topics: ImportedTopic[]
+  invalidItems: InvalidImportItem[]
+  duplicatesRemoved: number
+}
+
+export type DownloadRequest = {
+  topics: ImportedTopic[]
+}
+
+export type DownloadResultStatus = 'success' | 'failed'
+export type JobStatus = 'queued' | 'running' | 'success' | 'failed'
+
+export type DownloadResult = {
+  topicId: string
+  status: DownloadResultStatus
+  title?: string
+  author?: string
+  excerpt?: string
+  publishTime?: string
+  topicType?: string
+  url?: string
+  filePath?: string
+  htmlFilePath?: string
+  reason?: string
+}
+
+export type JobSnapshot = {
+  jobId: string
+  status: JobStatus
+  total: number
+  completed: number
+  successful: number
+  failed: number
+  startedAt: string
+  endedAt?: string
+  outputDir: string
+  error?: string
+  results: DownloadResult[]
+}
+
+export type ConfigStatusResponse = {
+  ready: boolean
+  outputDir: string
+  groupId?: string
+  groupName?: string
+  missing: string[]
+}
+
+export type StartDownloadResponse = {
+  jobId: string
+}
+
+export type AuthStatusResponse = {
+  loggedIn: boolean
+  sessionAvailable: boolean
+  source?: string
+  updatedAt?: string
+}
+
+export type AuthSessionStatus = 'pending' | 'running' | 'success' | 'failed'
+
+export type AuthSessionResponse = {
+  sessionId: string
+  status: AuthSessionStatus
+  createdAt: string
+  updatedAt: string
+  error?: string
+}

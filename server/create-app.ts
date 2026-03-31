@@ -1,0 +1,290 @@
+import { exec } from 'node:child_process'
+import path from 'node:path'
+import { promisify } from 'node:util'
+
+import cors from 'cors'
+import express from 'express'
+import { z } from 'zod'
+
+import { readConfig, getMissingEnv, type RuntimeConfig } from './config.js'
+import { normalizeImportedTopics, extractGroupTopicsApiUrls, GROUP_TOPICS_URL_MARKER } from './services/import-normalizer.js'
+import { createJobRunner } from './services/job-runner.js'
+import { createLoginSyncService, type LoginSyncService } from './services/login-sync.js'
+import { createZsxqClient } from './services/zsxq-client.js'
+import type { ImportedTopic } from '../shared/contracts.js'
+
+const openExec = promisify(exec)
+const prefetchedTopicSchema = z.object({
+  topic_id: z.union([z.string(), z.number()]).optional(),
+  topic_uid: z.union([z.string(), z.number()]).optional(),
+  title: z.string().optional(),
+  type: z.string().optional(),
+  create_time: z.union([z.string(), z.number()]).optional(),
+  talk: z
+    .object({
+      text: z.string().optional(),
+      task_id: z.union([z.string(), z.number()]).optional(),
+      task_uid: z.union([z.string(), z.number()]).optional(),
+      owner: z.object({ name: z.string().optional() }).passthrough().optional(),
+      article: z
+        .object({
+          title: z.string().optional(),
+          article_id: z.union([z.string(), z.number()]).optional(),
+          article_url: z.string().optional(),
+          inline_article_url: z.string().optional(),
+          markdown: z.string().optional(),
+        })
+        .passthrough()
+        .optional(),
+      images: z
+        .array(
+          z
+            .object({
+              image_id: z.union([z.string(), z.number()]).optional(),
+              type: z.string().optional(),
+              thumbnail: z.object({ url: z.string().optional() }).passthrough().optional(),
+              large: z.object({ url: z.string().optional() }).passthrough().optional(),
+              original: z.object({ url: z.string().optional() }).passthrough().optional(),
+            })
+            .passthrough(),
+        )
+        .optional(),
+    })
+    .passthrough()
+    .optional(),
+  task: z
+    .object({
+      text: z.string().optional(),
+      owner: z.object({ name: z.string().optional() }).passthrough().optional(),
+    })
+    .passthrough()
+    .optional(),
+  question: z
+    .object({
+      text: z.string().optional(),
+      owner: z.object({ name: z.string().optional() }).passthrough().optional(),
+      questionee: z.object({ name: z.string().optional() }).passthrough().optional(),
+    })
+    .passthrough()
+    .optional(),
+  answer: z
+    .object({
+      text: z.string().optional(),
+      owner: z.object({ name: z.string().optional() }).passthrough().optional(),
+    })
+    .passthrough()
+    .optional(),
+  solution: z
+    .object({
+      text: z.string().optional(),
+      task_id: z.union([z.string(), z.number()]).optional(),
+      task_uid: z.union([z.string(), z.number()]).optional(),
+      owner: z.object({ name: z.string().optional() }).passthrough().optional(),
+      images: z
+        .array(
+          z
+            .object({
+              image_id: z.union([z.string(), z.number()]).optional(),
+              type: z.string().optional(),
+              thumbnail: z.object({ url: z.string().optional() }).passthrough().optional(),
+              large: z.object({ url: z.string().optional() }).passthrough().optional(),
+              original: z.object({ url: z.string().optional() }).passthrough().optional(),
+            })
+            .passthrough(),
+        )
+        .optional(),
+    })
+    .passthrough()
+    .optional(),
+  owner: z.object({ name: z.string().optional() }).optional(),
+}).passthrough()
+
+type CreateAppOptions = {
+  loginSyncService?: LoginSyncService
+}
+
+export function createApp(config: RuntimeConfig = readConfig(), options: CreateAppOptions = {}) {
+  const app = express()
+  const jobRunner = createJobRunner(config)
+  const zsxqClient = createZsxqClient(config)
+  const runtimeCredentialsPath = config.runtimeCredentialsPath ?? path.resolve(process.cwd(), '.local', 'credentials.json')
+  const loginSyncService =
+    options.loginSyncService ??
+    createLoginSyncService({
+      credentialsFilePath: runtimeCredentialsPath,
+      onCredentialsSynced(credentials) {
+        config.zsxq.accessToken = credentials.accessToken
+        config.zsxq.sessionId = credentials.sessionId
+      },
+    })
+
+  app.use(cors())
+  app.use(express.json({ limit: '5mb' }))
+
+  app.get('/api/config-status', (_request, response) => {
+    const missing = getMissingEnv(config)
+    response.json({
+      ready: missing.length === 0,
+      groupId: config.zsxq.groupId,
+      groupName: config.zsxq.groupName,
+      outputDir: config.outputDir,
+      missing,
+    })
+  })
+
+  app.post('/api/import-topics', async (request, response) => {
+    const bodySchema = z.object({
+      rawInput: z.string().default(''),
+    })
+
+    const payload = bodySchema.parse(request.body)
+    const normalized = normalizeImportedTopics(payload.rawInput)
+    const listUrls = extractGroupTopicsApiUrls(payload.rawInput)
+
+    let expandedTopics: ImportedTopic[] = []
+    if (listUrls.length > 0) {
+      for (const listUrl of listUrls) {
+        const topics = await zsxqClient.fetchTopicsFromListUrl(listUrl)
+        expandedTopics = expandedTopics.concat(topics)
+      }
+    }
+
+    const deduped = new Map<string, ImportedTopic>()
+    for (const topic of [...expandedTopics, ...normalized.topics]) {
+      if (!deduped.has(topic.topicId)) {
+        deduped.set(topic.topicId, topic)
+      }
+    }
+
+    const finalTopics = Array.from(deduped.values())
+
+    response.json({
+      topics: finalTopics,
+      invalidItems: normalized.invalidItems.filter((item) => item.reason !== GROUP_TOPICS_URL_MARKER),
+      duplicatesRemoved:
+        normalized.duplicatesRemoved +
+        expandedTopics.length +
+        normalized.topics.length -
+        deduped.size,
+    })
+  })
+
+  app.post('/api/download', async (request, response) => {
+    const bodySchema = z.object({
+      topics: z.array(
+        z.object({
+          topicId: z.string().min(1),
+          url: z.string().optional(),
+          titleHint: z.string().optional(),
+          createTimeHint: z.string().optional(),
+          prefetchedTopic: prefetchedTopicSchema.optional(),
+        }),
+      ),
+    })
+
+    const payload = bodySchema.parse(request.body)
+    const jobId = await jobRunner.start(payload.topics as ImportedTopic[])
+    response.status(202).json({ jobId })
+  })
+
+  app.get('/api/jobs/:jobId', (request, response) => {
+    const snapshot = jobRunner.get(request.params.jobId)
+    if (!snapshot) {
+      response.status(404).json({ message: 'Job not found.' })
+      return
+    }
+
+    response.json(snapshot)
+  })
+
+  app.post('/api/open-output', async (_request, response) => {
+    await openDirectory(config.outputDir)
+    response.status(204).send()
+  })
+
+  app.post('/api/open-file', async (request, response) => {
+    const bodySchema = z.object({
+      path: z.string().min(1),
+      selectFile: z.boolean().optional().default(true),
+    })
+
+    const payload = bodySchema.parse(request.body)
+    await openFileTarget(payload.path, payload.selectFile)
+    response.status(204).send()
+  })
+
+  app.get('/api/auth/status', async (_request, response, next) => {
+    try {
+      response.json(await loginSyncService.getAuthStatus())
+    } catch (error) {
+      next(error)
+    }
+  })
+
+  app.post('/api/auth/session', async (_request, response, next) => {
+    try {
+      const session = loginSyncService.createSession()
+      setTimeout(() => {
+        void loginSyncService.launchSession(session.sessionId)
+      }, 0)
+      response.status(201).json(session)
+    } catch (error) {
+      next(error)
+    }
+  })
+
+  app.get('/api/auth/session/:sessionId', async (request, response, next) => {
+    try {
+      const session = loginSyncService.getSession(request.params.sessionId)
+      if (!session) {
+        response.status(404).json({ message: 'Auth session not found.' })
+        return
+      }
+
+      response.json(session)
+    } catch (error) {
+      next(error)
+    }
+  })
+
+  app.use((error: unknown, _request: express.Request, response: express.Response, next: express.NextFunction) => {
+    void next
+    const message = error instanceof Error ? error.message : 'Unexpected server error.'
+    response.status(400).json({ message })
+  })
+
+  return app
+}
+
+async function openDirectory(directory: string): Promise<void> {
+  const quoted = `"${directory}"`
+  if (process.platform === 'win32') {
+    await openExec(`start "" ${quoted}`, { shell: 'cmd.exe' })
+    return
+  }
+
+  if (process.platform === 'darwin') {
+    await openExec(`open ${quoted}`)
+    return
+  }
+
+  await openExec(`xdg-open ${quoted}`)
+}
+
+async function openFileTarget(targetPath: string, selectFile: boolean): Promise<void> {
+  const resolvedPath = path.resolve(targetPath)
+
+  if (process.platform === 'win32') {
+    const normalizedPath = resolvedPath.replace(/\//g, '\\')
+    if (selectFile) {
+      await openExec(`explorer.exe /select,"${normalizedPath}"`)
+      return
+    }
+
+    await openExec(`start "" "${normalizedPath}"`, { shell: 'cmd.exe' })
+    return
+  }
+
+  const directory = selectFile ? path.dirname(resolvedPath) : resolvedPath
+  await openDirectory(directory)
+}

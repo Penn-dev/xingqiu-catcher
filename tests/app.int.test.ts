@@ -1,0 +1,220 @@
+import fs from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
+
+import request from 'supertest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+
+import { createApp } from '../server/create-app.js'
+import type { RuntimeConfig } from '../server/config.js'
+import { createLoginSyncService } from '../server/services/login-sync.js'
+
+describe('createApp integration', () => {
+  let tempDir: string
+  let originalFetch: typeof fetch
+
+  beforeEach(async () => {
+    tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'xingqiu-catcher-'))
+    originalFetch = global.fetch
+  })
+
+  afterEach(async () => {
+    global.fetch = originalFetch
+    await fs.rm(tempDir, { recursive: true, force: true })
+    vi.restoreAllMocks()
+  })
+
+  it('imports topics and completes a download job end-to-end', async () => {
+    global.fetch = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          resp_data: {
+            topic: {
+              topic_id: '123456789',
+              title: 'End to end topic',
+              create_time: '2026-03-11T10:00:00.000Z',
+              talk: {
+                text: 'End to end topic\nBody content',
+                owner: { name: 'Test Author' },
+              },
+            },
+          },
+        }),
+        {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        },
+      ),
+    )
+
+    const config: RuntimeConfig = {
+      port: 8787,
+      outputDir: tempDir,
+      zsxq: {
+        accessToken: 'token',
+        sessionId: 'session',
+        groupId: 'group-1',
+        apiBaseUrl: 'https://api.zsxq.com/v2',
+        requestDelayMs: 0,
+        concurrency: 1,
+      },
+    }
+
+    const app = createApp(config)
+
+    const importResponse = await request(app)
+      .post('/api/import-topics')
+      .send({ rawInput: 'https://t.zsxq.com/topic/123456789' })
+
+    expect(importResponse.status).toBe(200)
+    expect(importResponse.body.topics).toHaveLength(1)
+
+    const downloadResponse = await request(app)
+      .post('/api/download')
+      .send({ topics: importResponse.body.topics })
+
+    expect(downloadResponse.status).toBe(202)
+
+    const jobId = downloadResponse.body.jobId as string
+    let status = await request(app).get(`/api/jobs/${jobId}`)
+
+    for (let attempt = 0; attempt < 20 && ['queued', 'running'].includes(status.body.status); attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      status = await request(app).get(`/api/jobs/${jobId}`)
+    }
+
+    expect(status.body.status).toBe('success')
+    expect(status.body.successful).toBe(1)
+
+    const groupDir = path.join(tempDir, 'group-1')
+    const files = await fs.readdir(groupDir)
+    expect(files).toContain('index.md')
+    expect(files).toContain('index.json')
+    expect(files).toContain('index.html')
+    expect(files).toContain('assets')
+    expect(files).toContain('posts')
+    expect(files.some((file) => file.endsWith('.md') && file !== 'index.md')).toBe(true)
+    const postsDir = path.join(groupDir, 'posts')
+    const postFiles = await fs.readdir(postsDir)
+    expect(postFiles.some((file) => file.endsWith('_123456789.html'))).toBe(true)
+  })
+
+  it('expands topic-list URL arrays into merged and deduped topics during import', async () => {
+    global.fetch = vi.fn<typeof fetch>(async (input) => {
+      const url = String(input)
+      const payload =
+        url.includes('end_time=2025-12-03')
+          ? {
+              resp_data: {
+                topics: [
+                  {
+                    topic_id: '55188584222188540',
+                    title: 'OpenClaw',
+                    create_time: '2026-03-10T10:00:00.000Z',
+                    talk: { text: 'A', owner: { name: 'Author A' } },
+                  },
+                  {
+                    topic_id: '45811512444824520',
+                    title: 'Second topic',
+                    create_time: '2026-03-09T10:00:00.000Z',
+                    talk: { text: 'B', owner: { name: 'Author B' } },
+                  },
+                ],
+              },
+            }
+          : {
+              resp_data: {
+                topics: [
+                  {
+                    topic_id: '55188584222188540',
+                    title: 'OpenClaw',
+                    create_time: '2026-03-10T10:00:00.000Z',
+                    talk: { text: 'A', owner: { name: 'Author A' } },
+                  },
+                ],
+              },
+            }
+
+      return new Response(JSON.stringify(payload), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      })
+    })
+
+    const config: RuntimeConfig = {
+      port: 8787,
+      outputDir: tempDir,
+      zsxq: {
+        accessToken: 'token',
+        sessionId: '',
+        groupId: '48884222841448',
+        apiBaseUrl: 'https://api.zsxq.com/v2',
+        requestDelayMs: 0,
+        concurrency: 1,
+      },
+    }
+
+    const app = createApp(config)
+
+    const rawInput = JSON.stringify([
+      'https://api.zsxq.com/v2/groups/48884222841448/topics?scope=all&count=20',
+      'https://api.zsxq.com/v2/groups/48884222841448/topics?scope=all&count=20&end_time=2025-12-03T17%3A17%3A54.721%2B0800',
+    ])
+
+    const importResponse = await request(app).post('/api/import-topics').send({ rawInput })
+
+    expect(importResponse.status).toBe(200)
+    expect(importResponse.body.invalidItems).toHaveLength(0)
+    expect(importResponse.body.topics).toHaveLength(2)
+    expect(importResponse.body.duplicatesRemoved).toBe(1)
+    expect(importResponse.body.topics.map((topic: { topicId: string }) => topic.topicId)).toEqual([
+      '55188584222188540',
+      '45811512444824520',
+    ])
+  })
+
+  it('creates and polls an auth session', async () => {
+    const config: RuntimeConfig = {
+      port: 8787,
+      outputDir: tempDir,
+      runtimeCredentialsPath: path.join(tempDir, '.local', 'credentials.json'),
+      zsxq: {
+        accessToken: undefined,
+        sessionId: '',
+        groupId: '48884222841448',
+        apiBaseUrl: 'https://api.zsxq.com/v2',
+        requestDelayMs: 0,
+        concurrency: 1,
+      },
+    }
+
+    const loginSyncService = createLoginSyncService({
+      credentialsFilePath: config.runtimeCredentialsPath ?? path.join(tempDir, '.local', 'credentials.json'),
+      browserAdapter: {
+        async runLoginFlow() {
+          return { accessToken: 'token', sessionId: 'session' }
+        },
+      },
+    })
+
+    const app = createApp(config, { loginSyncService })
+
+    const createResponse = await request(app).post('/api/auth/session').send({})
+    expect(createResponse.status).toBe(201)
+    expect(createResponse.body.status).toBe('pending')
+
+    let sessionResponse = await request(app).get(`/api/auth/session/${createResponse.body.sessionId as string}`)
+    for (let attempt = 0; attempt < 20 && ['pending', 'running'].includes(sessionResponse.body.status); attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      sessionResponse = await request(app).get(`/api/auth/session/${createResponse.body.sessionId as string}`)
+    }
+
+    expect(sessionResponse.status).toBe(200)
+    expect(sessionResponse.body.status).toBe('success')
+
+    const statusResponse = await request(app).get('/api/auth/status')
+    expect(statusResponse.status).toBe(200)
+    expect(statusResponse.body.loggedIn).toBe(true)
+    expect(statusResponse.body.sessionAvailable).toBe(true)
+  })
+})
