@@ -2,6 +2,7 @@ import { AUTOMATION_CONSOLE_API } from '../shared/contracts.js'
 import type {
   AuthSessionResponse,
   AuthStatusResponse,
+  AppSettings,
   GroupDiscoveryResponse,
   GroupStatusCard,
   GroupStatusResponse,
@@ -75,6 +76,17 @@ export async function fetchGroupCards(): Promise<GroupStatusResponse> {
 
 export function fetchAuthStatus(): Promise<AuthStatusResponse> {
   return requestJson<AuthStatusResponse>(AUTOMATION_CONSOLE_API.authStatus)
+}
+
+export function fetchAppSettings(): Promise<AppSettings> {
+  return requestJson<AppSettings>(AUTOMATION_CONSOLE_API.appSettings)
+}
+
+export function saveAppSettings(payload: Partial<AppSettings>): Promise<AppSettings> {
+  return requestJson<AppSettings>(AUTOMATION_CONSOLE_API.appSettings, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
 }
 
 export function startAuthSession(): Promise<AuthSessionResponse> {

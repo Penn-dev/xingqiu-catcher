@@ -1,8 +1,8 @@
 import { startTransition, useCallback, useEffect, useMemo, useState } from 'react'
 import './App.css'
 
-import type { AuthSessionResponse, AuthStatusResponse, GroupStatusCard, GroupStatusResponse, JobSnapshot } from '../shared/contracts'
-import { ApiError, fetchAuthSession, fetchAuthStatus, fetchGroupCards, fetchJob, openFileTarget, openOutputDirectory, startAuthSession, syncGroup } from './api'
+import type { AppSettings, AuthSessionResponse, AuthStatusResponse, GroupStatusCard, GroupStatusResponse, JobSnapshot } from '../shared/contracts'
+import { ApiError, fetchAppSettings, fetchAuthSession, fetchAuthStatus, fetchGroupCards, fetchJob, openFileTarget, openOutputDirectory, saveAppSettings, startAuthSession, syncGroup } from './api'
 
 type GroupTab = 'joined' | 'managed'
 type GroupSort = 'priority' | 'name' | 'recentExport'
@@ -17,6 +17,7 @@ type ActiveGroupTask = {
 function App() {
   const [authStatus, setAuthStatus] = useState<AuthStatusResponse | null>(null)
   const [authSession, setAuthSession] = useState<AuthSessionResponse | null>(null)
+  const [appSettings, setAppSettings] = useState<AppSettings | null>(null)
   const [groupCards, setGroupCards] = useState<GroupStatusCard[]>([])
   const [groupCardsUpdatedAt, setGroupCardsUpdatedAt] = useState<string | null>(null)
   const [activeTab, setActiveTab] = useState<GroupTab>('joined')
@@ -34,6 +35,17 @@ function App() {
       })
     } catch (error) {
       setErrorMessage(resolveErrorMessage(error, '加载登录状态失败。'))
+    }
+  }, [])
+
+  const refreshAppSettings = useCallback(async () => {
+    try {
+      const settings = await fetchAppSettings()
+      startTransition(() => {
+        setAppSettings(settings)
+      })
+    } catch (error) {
+      setErrorMessage(resolveErrorMessage(error, '加载应用设置失败。'))
     }
   }, [])
 
@@ -100,7 +112,8 @@ function App() {
 
   useEffect(() => {
     void refreshAuthStatus()
-  }, [refreshAuthStatus])
+    void refreshAppSettings()
+  }, [refreshAuthStatus, refreshAppSettings])
 
   useEffect(() => {
     if (!authStatus?.loggedIn) {
@@ -203,6 +216,26 @@ function App() {
       await openOutputDirectory()
     } catch (error) {
       setErrorMessage(resolveErrorMessage(error, '打开导出目录失败。'))
+    } finally {
+      setPendingAction(null)
+    }
+  }
+
+  async function handleSaveSettings() {
+    if (!appSettings) {
+      return
+    }
+
+    setPendingAction('settings')
+    setErrorMessage(null)
+
+    try {
+      const saved = await saveAppSettings(appSettings)
+      startTransition(() => {
+        setAppSettings(saved)
+      })
+    } catch (error) {
+      setErrorMessage(resolveErrorMessage(error, '保存应用设置失败。'))
     } finally {
       setPendingAction(null)
     }
@@ -373,6 +406,118 @@ function App() {
         </section>
 
         <section className="panel panel--task">
+          <section className="settings-card">
+            <div className="panel__header">
+              <div>
+                <p className="panel__kicker">应用设置</p>
+                <h2>桌面版预留配置</h2>
+              </div>
+              <button className="button" onClick={() => void handleSaveSettings()} disabled={!appSettings || pendingAction === 'settings'}>
+                {pendingAction === 'settings' ? '正在保存...' : '保存设置'}
+              </button>
+            </div>
+
+            {appSettings ? (
+              <div className="settings-grid">
+                <label className="field field--checkbox">
+                  <span>保留登录态</span>
+                  <input
+                    type="checkbox"
+                    checked={appSettings.preserveLogin}
+                    onChange={(event) =>
+                      setAppSettings((current) =>
+                        current
+                          ? {
+                              ...current,
+                              preserveLogin: event.target.checked,
+                            }
+                          : current,
+                      )
+                    }
+                  />
+                </label>
+
+                <label className="field">
+                  <span>并发抓取数</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={6}
+                    value={appSettings.maxConcurrentGroups}
+                    onChange={(event) =>
+                      setAppSettings((current) =>
+                        current
+                          ? {
+                              ...current,
+                              maxConcurrentGroups: Number(event.target.value || current.maxConcurrentGroups),
+                            }
+                          : current,
+                      )
+                    }
+                  />
+                </label>
+
+                <label className="field">
+                  <span>自动重试次数</span>
+                  <input
+                    type="number"
+                    min={0}
+                    max={5}
+                    value={appSettings.autoRetryCount}
+                    onChange={(event) =>
+                      setAppSettings((current) =>
+                        current
+                          ? {
+                              ...current,
+                              autoRetryCount: Number(event.target.value || current.autoRetryCount),
+                            }
+                          : current,
+                      )
+                    }
+                  />
+                </label>
+
+                <label className="field field--full">
+                  <span>Markdown 导出目录</span>
+                  <input
+                    type="text"
+                    value={appSettings.markdownOutputDir}
+                    onChange={(event) =>
+                      setAppSettings((current) =>
+                        current
+                          ? {
+                              ...current,
+                              markdownOutputDir: event.target.value,
+                            }
+                          : current,
+                      )
+                    }
+                  />
+                </label>
+
+                <label className="field field--full">
+                  <span>HTML 导出目录</span>
+                  <input
+                    type="text"
+                    value={appSettings.htmlOutputDir}
+                    onChange={(event) =>
+                      setAppSettings((current) =>
+                        current
+                          ? {
+                              ...current,
+                              htmlOutputDir: event.target.value,
+                            }
+                          : current,
+                      )
+                    }
+                  />
+                </label>
+              </div>
+            ) : (
+              <EmptyState title="暂无应用设置" description="工具启动后会自动读取本地设置，你也可以在这里修改后保存。" compact />
+            )}
+          </section>
+
           <div className="panel__header">
             <div>
               <p className="panel__kicker">任务区</p>

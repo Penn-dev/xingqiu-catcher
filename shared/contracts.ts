@@ -207,11 +207,20 @@ export type GroupSyncResponse = {
   jobId: string
 }
 
+export type AppSettings = {
+  preserveLogin: boolean
+  maxConcurrentGroups: number
+  autoRetryCount: number
+  markdownOutputDir: string
+  htmlOutputDir: string
+}
+
 export const AUTOMATION_CONSOLE_API = {
   authStatus: '/api/auth/status',
   authSession: '/api/auth/session',
   authSessionPattern: '/api/auth/session/:sessionId',
   authSessionById: (sessionId: string) => `/api/auth/session/${encodeURIComponent(sessionId)}`,
+  appSettings: '/api/app-settings',
   groups: '/api/groups',
   groupsStatus: '/api/groups/status',
   groupSyncPattern: '/api/groups/:groupId/sync',
@@ -221,5 +230,8 @@ export const AUTOMATION_CONSOLE_API = {
   openOutput: '/api/open-output',
   openFile: '/api/open-file',
 } as const
+
+export const DESKTOP_PACKAGE_TARGETS = ['windows-installer', 'windows-portable'] as const
+export const SKILL_PACKAGE_MODE = 'core-plus-skeleton' as const
 
 export const PLANNED_PACKAGING_TARGETS = ['桌面应用（Tauri）', 'Codex Skill 封装'] as const

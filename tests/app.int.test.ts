@@ -536,20 +536,52 @@ describe('createApp integration', () => {
     expect(response.status).toBe(429)
     expect(response.body.message).toContain('触发限流')
   })
+
+  it('reads and updates application settings', async () => {
+    const app = createApp(buildConfig(tempDir))
+
+    const readResponse = await request(app).get('/api/app-settings')
+    expect(readResponse.status).toBe(200)
+    expect(readResponse.body.maxConcurrentGroups).toBe(2)
+    expect(readResponse.body.preserveLogin).toBe(true)
+
+    const updateResponse = await request(app).post('/api/app-settings').send({
+      preserveLogin: false,
+      maxConcurrentGroups: 3,
+      autoRetryCount: 1,
+      markdownOutputDir: path.join(tempDir, 'custom-md'),
+      htmlOutputDir: path.join(tempDir, 'custom-html'),
+    })
+
+    expect(updateResponse.status).toBe(200)
+    expect(updateResponse.body.preserveLogin).toBe(false)
+    expect(updateResponse.body.maxConcurrentGroups).toBe(3)
+    expect(updateResponse.body.autoRetryCount).toBe(1)
+    expect(updateResponse.body.markdownOutputDir).toBe(path.join(tempDir, 'custom-md'))
+    expect(updateResponse.body.htmlOutputDir).toBe(path.join(tempDir, 'custom-html'))
+  })
 })
 
 function buildConfig(outputDir: string): RuntimeConfig {
   return {
     port: 8787,
     outputDir,
+    appSettingsPath: path.join(outputDir, '.local', 'app-settings.json'),
+    appSettings: {
+      preserveLogin: true,
+      maxConcurrentGroups: 2,
+      autoRetryCount: 2,
+      markdownOutputDir: path.join(outputDir, 'markdown'),
+      htmlOutputDir: path.join(outputDir, 'html'),
+    },
     zsxq: {
-        accessToken: 'token',
-        sessionId: 'session',
-        groupId: '1',
-        apiBaseUrl: 'https://api.zsxq.com/v2',
-        requestDelayMs: 0,
-        concurrency: 1,
-      },
+      accessToken: 'token',
+      sessionId: 'session',
+      groupId: '1',
+      apiBaseUrl: 'https://api.zsxq.com/v2',
+      requestDelayMs: 0,
+      concurrency: 1,
+    },
   }
 }
 

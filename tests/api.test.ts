@@ -1,6 +1,6 @@
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest'
 
-import { fetchGroupCards, openFileTarget, syncGroup } from '../src/api.js'
+import { fetchAppSettings, fetchGroupCards, openFileTarget, saveAppSettings, syncGroup } from '../src/api.js'
 
 describe('api client', () => {
   const originalFetch = global.fetch
@@ -26,6 +26,66 @@ describe('api client', () => {
     await fetchGroupCards()
 
     expect(fetchMock).toHaveBeenCalledWith('/api/groups/status', expect.any(Object))
+  })
+
+  it('loads application settings from the console endpoint', async () => {
+    const fetchMock = vi.mocked(fetch)
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          preserveLogin: true,
+          maxConcurrentGroups: 2,
+          autoRetryCount: 2,
+          markdownOutputDir: 'E:/tmp/md',
+          htmlOutputDir: 'E:/tmp/html',
+        }),
+        {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        },
+      ),
+    )
+
+    await fetchAppSettings()
+
+    expect(fetchMock).toHaveBeenCalledWith('/api/app-settings', expect.any(Object))
+  })
+
+  it('saves application settings through the console endpoint', async () => {
+    const fetchMock = vi.mocked(fetch)
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          preserveLogin: false,
+          maxConcurrentGroups: 3,
+          autoRetryCount: 1,
+          markdownOutputDir: 'E:/tmp/md',
+          htmlOutputDir: 'E:/tmp/html',
+        }),
+        {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        },
+      ),
+    )
+
+    await saveAppSettings({
+      preserveLogin: false,
+      maxConcurrentGroups: 3,
+      autoRetryCount: 1,
+    })
+
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/api/app-settings',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({
+          preserveLogin: false,
+          maxConcurrentGroups: 3,
+          autoRetryCount: 1,
+        }),
+      }),
+    )
   })
 
   it('starts sync for a specific group', async () => {

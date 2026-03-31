@@ -7,6 +7,7 @@ import express from 'express'
 import { z } from 'zod'
 
 import { readConfig, getMissingEnv, type RuntimeConfig } from './config.js'
+import { createAppSettingsService } from './services/app-settings.js'
 import { createGroupDiscoveryService } from './services/group-discovery.js'
 import { createGroupStatusService } from './services/group-status.js'
 import { createGroupSyncService } from './services/group-sync.js'
@@ -113,6 +114,17 @@ export function createApp(config: RuntimeConfig = readConfig(), options: CreateA
   const groupSyncService = createGroupSyncService(buildGroupTopicPageFetcher(config, zsxqClient))
   const groupDiscoveryService = createGroupDiscoveryService(config)
   const groupStatusService = createGroupStatusService(config.outputDir)
+  const appSettingsDefaults = config.appSettings ?? {
+    preserveLogin: true,
+    maxConcurrentGroups: 2,
+    autoRetryCount: 2,
+    markdownOutputDir: config.outputDir,
+    htmlOutputDir: config.outputDir,
+  }
+  const appSettingsService = createAppSettingsService({
+    filePath: config.appSettingsPath ?? path.resolve(process.cwd(), '.local', 'app-settings.json'),
+    defaults: appSettingsDefaults,
+  })
   const runtimeCredentialsPath = config.runtimeCredentialsPath ?? path.resolve(process.cwd(), '.local', 'credentials.json')
   const loginSyncService =
     options.loginSyncService ??
@@ -213,6 +225,32 @@ export function createApp(config: RuntimeConfig = readConfig(), options: CreateA
       })
 
       response.status(202).json({ jobId })
+    } catch (error) {
+      next(error)
+    }
+  })
+
+  app.get(AUTOMATION_CONSOLE_API.appSettings, async (_request, response, next) => {
+    try {
+      response.json(await appSettingsService.read())
+    } catch (error) {
+      next(error)
+    }
+  })
+
+  app.post(AUTOMATION_CONSOLE_API.appSettings, async (request, response, next) => {
+    try {
+      const bodySchema = z.object({
+        preserveLogin: z.boolean().optional(),
+        maxConcurrentGroups: z.number().int().min(1).max(6).optional(),
+        autoRetryCount: z.number().int().min(0).max(5).optional(),
+        markdownOutputDir: z.string().min(1).optional(),
+        htmlOutputDir: z.string().min(1).optional(),
+      })
+
+      const settings = await appSettingsService.save(bodySchema.parse(request.body))
+      config.appSettings = settings
+      response.json(settings)
     } catch (error) {
       next(error)
     }
