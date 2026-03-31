@@ -50,6 +50,7 @@ export function createGroupStatusService(outputDir: string) {
       localLatestTime: localSnapshot.latestTime,
       remoteLatestTime: group.remoteLatestTime,
       exportedAt: localSnapshot.exportedAt,
+      localHomePath: path.join(outputDir, group.groupId, 'index.html'),
     }
   }
 
@@ -114,11 +115,7 @@ function resolveGroupState(
     }
   }
 
-  if (
-    typeof remoteTopicCount === 'number' &&
-    !remoteLatestTime &&
-    localSnapshot.total === remoteTopicCount
-  ) {
+  if (typeof remoteTopicCount === 'number' && !remoteLatestTime && localSnapshot.total === remoteTopicCount) {
     return '已下载'
   }
 

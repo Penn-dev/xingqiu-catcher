@@ -221,7 +221,7 @@ export function createApp(config: RuntimeConfig = readConfig(), options: CreateA
   app.get('/api/jobs/:jobId', (request, response) => {
     const snapshot = jobRunner.get(request.params.jobId)
     if (!snapshot) {
-      response.status(404).json({ message: 'Job not found.' })
+      response.status(404).json({ message: '未找到任务。' })
       return
     }
 
@@ -285,7 +285,7 @@ export function createApp(config: RuntimeConfig = readConfig(), options: CreateA
     try {
       const session = loginSyncService.getSession(request.params.sessionId)
       if (!session) {
-        response.status(404).json({ message: 'Auth session not found.' })
+        response.status(404).json({ message: '未找到登录会话。' })
         return
       }
 
@@ -297,7 +297,7 @@ export function createApp(config: RuntimeConfig = readConfig(), options: CreateA
 
   app.use((error: unknown, _request: express.Request, response: express.Response, next: express.NextFunction) => {
     void next
-    const message = error instanceof Error ? error.message : 'Unexpected server error.'
+    const message = error instanceof Error ? error.message : '服务器发生未知错误。'
     const statusCode =
       typeof error === 'object' &&
       error !== null &&

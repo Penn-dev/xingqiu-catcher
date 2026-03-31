@@ -1,394 +1,434 @@
-import { startTransition, useEffect, useMemo, useState, type ReactNode } from 'react'
+import { startTransition, useCallback, useEffect, useMemo, useState } from 'react'
 import './App.css'
 
-import type { AuthSessionResponse, AuthStatusResponse, ConfigStatusResponse, ImportTopicsResponse, JobSnapshot } from '../shared/contracts'
-import {
-  fetchAuthSession,
-  fetchAuthStatus,
-  fetchConfigStatus,
-  fetchJob,
-  importTopics,
-  openOutputDirectory,
-  startAuthSession,
-  startDownload,
-} from './api'
-import { extractorScript } from './extractorScript'
+import type { AuthSessionResponse, AuthStatusResponse, GroupStatusCard, GroupStatusResponse, JobSnapshot } from '../shared/contracts'
+import { ApiError, fetchAuthSession, fetchAuthStatus, fetchGroupCards, fetchJob, openFileTarget, openOutputDirectory, startAuthSession, syncGroup } from './api'
 
-const initialImport: ImportTopicsResponse = {
-  topics: [],
-  invalidItems: [],
-  duplicatesRemoved: 0,
+type GroupTab = 'joined' | 'managed'
+type GroupSort = 'priority' | 'name' | 'recentExport'
+
+type ActiveGroupTask = {
+  groupId: string
+  groupName: string
+  jobId: string
+  job: JobSnapshot | null
 }
 
 function App() {
-  const [configStatus, setConfigStatus] = useState<ConfigStatusResponse | null>(null)
   const [authStatus, setAuthStatus] = useState<AuthStatusResponse | null>(null)
   const [authSession, setAuthSession] = useState<AuthSessionResponse | null>(null)
-  const [rawInput, setRawInput] = useState('')
-  const [importResult, setImportResult] = useState<ImportTopicsResponse>(initialImport)
-  const [activeJob, setActiveJob] = useState<JobSnapshot | null>(null)
+  const [groupCards, setGroupCards] = useState<GroupStatusCard[]>([])
+  const [groupCardsUpdatedAt, setGroupCardsUpdatedAt] = useState<string | null>(null)
+  const [activeTab, setActiveTab] = useState<GroupTab>('joined')
+  const [groupSearch, setGroupSearch] = useState('')
+  const [groupSort, setGroupSort] = useState<GroupSort>('priority')
+  const [activeGroupTask, setActiveGroupTask] = useState<ActiveGroupTask | null>(null)
   const [pendingAction, setPendingAction] = useState<string | null>(null)
   const [errorMessage, setErrorMessage] = useState<string | null>(null)
 
-  useEffect(() => {
-    void refreshConfig()
-    void refreshAuthStatus()
-  }, [])
-
-  useEffect(() => {
-    if (!activeJob || !['queued', 'running'].includes(activeJob.status)) {
-      return undefined
-    }
-
-    const timer = window.setInterval(() => {
-      void refreshJob(activeJob.jobId)
-    }, 1600)
-
-    return () => {
-      window.clearInterval(timer)
-    }
-  }, [activeJob])
-
-  useEffect(() => {
-    if (!authSession || !['pending', 'running'].includes(authSession.status)) {
-      return undefined
-    }
-
-    const timer = window.setInterval(() => {
-      void refreshAuthSession(authSession.sessionId)
-    }, 1600)
-
-    return () => {
-      window.clearInterval(timer)
-    }
-  }, [authSession])
-
-  const readyCount = importResult.topics.length
-  const canStart = readyCount > 0 && (configStatus?.ready ?? false) && pendingAction !== 'download'
-
-  const progressPercent = useMemo(() => {
-    if (!activeJob || activeJob.total === 0) {
-      return 0
-    }
-
-    return Math.round((activeJob.completed / activeJob.total) * 100)
-  }, [activeJob])
-
-  async function refreshConfig() {
-    try {
-      const status = await fetchConfigStatus()
-      setConfigStatus(status)
-    } catch (error) {
-      setErrorMessage(error instanceof Error ? error.message : 'Failed to load configuration status.')
-    }
-  }
-
-  async function refreshAuthStatus() {
+  const refreshAuthStatus = useCallback(async () => {
     try {
       const status = await fetchAuthStatus()
-      setAuthStatus(status)
-    } catch (error) {
-      setErrorMessage(error instanceof Error ? error.message : 'Failed to load auth status.')
-    }
-  }
-
-  async function refreshAuthSession(sessionId: string) {
-    try {
-      const session = await fetchAuthSession(sessionId)
       startTransition(() => {
-        setAuthSession(session)
+        setAuthStatus(status)
       })
+    } catch (error) {
+      setErrorMessage(resolveErrorMessage(error, '加载登录状态失败。'))
+    }
+  }, [])
 
-      if (session.status === 'success') {
-        await Promise.all([refreshAuthStatus(), refreshConfig()])
+  const refreshGroupCards = useCallback(async () => {
+    setPendingAction('groups')
+    setErrorMessage(null)
+
+    try {
+      const response = await fetchGroupCards()
+      startTransition(() => {
+        setGroupCards(flattenGroupCards(response))
+        setGroupCardsUpdatedAt(response.updatedAt ?? new Date().toISOString())
+      })
+    } catch (error) {
+      setErrorMessage(resolveErrorMessage(error, '加载星球列表失败。'))
+    } finally {
+      setPendingAction(null)
+    }
+  }, [])
+
+  const refreshAuthSession = useCallback(
+    async (sessionId: string) => {
+      try {
+        const session = await fetchAuthSession(sessionId)
+        startTransition(() => {
+          setAuthSession(session)
+        })
+
+        if (session.status === 'success') {
+          await Promise.all([refreshAuthStatus(), refreshGroupCards()])
+        }
+      } catch (error) {
+        if (isNotFound(error)) {
+          return
+        }
+
+        setErrorMessage(resolveErrorMessage(error, '刷新登录同步状态失败。'))
       }
-    } catch (error) {
-      setErrorMessage(error instanceof Error ? error.message : 'Failed to refresh auth session.')
-    }
-  }
+    },
+    [refreshAuthStatus, refreshGroupCards],
+  )
 
-  async function refreshJob(jobId: string) {
-    try {
-      const snapshot = await fetchJob(jobId)
-      startTransition(() => {
-        setActiveJob(snapshot)
+  const refreshActiveGroupJob = useCallback(
+    async (jobId: string) => {
+      try {
+        const snapshot = await fetchJob(jobId)
+        startTransition(() => {
+          setActiveGroupTask((current) => (current && current.jobId === jobId ? { ...current, job: snapshot } : current))
+        })
+
+        if (!['queued', 'running'].includes(snapshot.status)) {
+          await refreshGroupCards()
+        }
+      } catch (error) {
+        if (isNotFound(error)) {
+          return
+        }
+
+        setErrorMessage(resolveErrorMessage(error, '刷新任务进度失败。'))
+      }
+    },
+    [refreshGroupCards],
+  )
+
+  useEffect(() => {
+    void refreshAuthStatus()
+    void refreshGroupCards()
+  }, [refreshAuthStatus, refreshGroupCards])
+
+  useEffect(() => {
+    const sessionId = authSession?.sessionId
+    const sessionStatus = authSession?.status
+    if (!sessionId || !sessionStatus || !['pending', 'running'].includes(sessionStatus)) {
+      return undefined
+    }
+
+    void refreshAuthSession(sessionId)
+    const timer = window.setInterval(() => {
+      void refreshAuthSession(sessionId)
+    }, 1600)
+
+    return () => {
+      window.clearInterval(timer)
+    }
+  }, [authSession?.sessionId, authSession?.status, refreshAuthSession])
+
+  useEffect(() => {
+    const jobId = activeGroupTask?.jobId
+    const jobStatus = activeGroupTask?.job?.status
+    if (!jobId) {
+      return undefined
+    }
+
+    if (jobStatus && !['queued', 'running'].includes(jobStatus)) {
+      return undefined
+    }
+
+    void refreshActiveGroupJob(jobId)
+    const timer = window.setInterval(() => {
+      void refreshActiveGroupJob(jobId)
+    }, 1600)
+
+    return () => {
+      window.clearInterval(timer)
+    }
+  }, [activeGroupTask?.jobId, activeGroupTask?.job?.status, refreshActiveGroupJob])
+
+  const visibleGroupCards = useMemo(() => {
+    const query = groupSearch.trim().toLowerCase()
+
+    return groupCards
+      .filter((card) => card.membership === activeTab)
+      .filter((card) => {
+        if (!query) {
+          return true
+        }
+
+        return [card.name, card.description, card.groupId].join(' ').toLowerCase().includes(query)
       })
-    } catch (error) {
-      setErrorMessage(error instanceof Error ? error.message : 'Failed to refresh job status.')
-    }
-  }
+      .sort((left, right) => compareGroupCards(left, right, groupSort))
+  }, [activeTab, groupCards, groupSearch, groupSort])
 
-  async function handleImport() {
-    setPendingAction('import')
-    setErrorMessage(null)
-    try {
-      const result = await importTopics(rawInput)
-      startTransition(() => {
-        setImportResult(result)
-      })
-    } catch (error) {
-      setErrorMessage(error instanceof Error ? error.message : 'Failed to parse import payload.')
-    } finally {
-      setPendingAction(null)
-    }
-  }
-
-  async function handleDownload() {
-    setPendingAction('download')
-    setErrorMessage(null)
-    try {
-      const response = await startDownload(importResult.topics)
-      await refreshJob(response.jobId)
-    } catch (error) {
-      setErrorMessage(error instanceof Error ? error.message : 'Failed to start the download job.')
-    } finally {
-      setPendingAction(null)
-    }
-  }
-
-  async function handleCopyScript() {
-    setPendingAction('copy')
-    try {
-      await navigator.clipboard.writeText(extractorScript)
-    } catch {
-      setErrorMessage('Clipboard copy failed. Copy the script manually from the code panel.')
-    } finally {
-      setPendingAction(null)
-    }
-  }
-
-  async function handleOpenOutput() {
-    setPendingAction('open')
-    try {
-      await openOutputDirectory()
-    } catch (error) {
-      setErrorMessage(error instanceof Error ? error.message : 'Failed to open the output directory.')
-    } finally {
-      setPendingAction(null)
-    }
-  }
+  const joinedCount = useMemo(() => groupCards.filter((card) => card.membership === 'joined').length, [groupCards])
+  const managedCount = useMemo(() => groupCards.filter((card) => card.membership === 'managed').length, [groupCards])
+  const taskSnapshot = activeGroupTask?.job
+  const recentSyncText = useMemo(
+    () => formatRecentSyncTime(authStatus, groupCardsUpdatedAt, taskSnapshot),
+    [authStatus, groupCardsUpdatedAt, taskSnapshot],
+  )
+  const taskStatusText = taskSnapshot ? formatJobStatus(taskSnapshot.status) : '等待任务进度'
+  const taskStatusTone = taskSnapshot ? getJobTone(taskSnapshot.status) : 'neutral'
+  const progressPercent = taskSnapshot ? Math.round((taskSnapshot.completed / Math.max(taskSnapshot.total, 1)) * 100) : 0
+  const latestError = taskSnapshot?.error ?? findLatestFailedReason(taskSnapshot?.results ?? []) ?? '暂无错误'
 
   async function handleLoginSync() {
     setPendingAction('auth')
     setErrorMessage(null)
+
     try {
       const session = await startAuthSession()
       startTransition(() => {
         setAuthSession(session)
       })
     } catch (error) {
-      setErrorMessage(error instanceof Error ? error.message : 'Failed to start login sync.')
+      setErrorMessage(resolveErrorMessage(error, '启动登录同步失败。'))
+    } finally {
+      setPendingAction(null)
+    }
+  }
+
+  async function handleOpenOutput() {
+    setPendingAction('output')
+    setErrorMessage(null)
+
+    try {
+      await openOutputDirectory()
+    } catch (error) {
+      setErrorMessage(resolveErrorMessage(error, '打开导出目录失败。'))
+    } finally {
+      setPendingAction(null)
+    }
+  }
+
+  async function handleSyncGroup(card: GroupStatusCard) {
+    setPendingAction(`sync:${card.groupId}`)
+    setErrorMessage(null)
+
+    try {
+      const response = await syncGroup(card.groupId, {
+        groupName: card.name,
+        groupDescription: card.description || undefined,
+      })
+
+      startTransition(() => {
+        setActiveGroupTask({
+          groupId: card.groupId,
+          groupName: card.name,
+          jobId: response.jobId,
+          job: null,
+        })
+      })
+    } catch (error) {
+      setErrorMessage(resolveErrorMessage(error, '启动星球抓取失败。'))
+    } finally {
+      setPendingAction(null)
+    }
+  }
+
+  async function handleOpenLocalHome(card: GroupStatusCard) {
+    if (!card.localHomePath) {
+      return
+    }
+
+    setPendingAction(`open:${card.groupId}`)
+    setErrorMessage(null)
+
+    try {
+      await openFileTarget(card.localHomePath, false)
+    } catch (error) {
+      setErrorMessage(resolveErrorMessage(error, '打开本地主页失败。'))
     } finally {
       setPendingAction(null)
     }
   }
 
   return (
-    <div className="shell">
-      <header className="hero">
-        <div className="hero__copy">
-          <p className="eyebrow">Knowledge Planet Capture Station</p>
-          <h1>Turn manually loaded ZSXQ posts into a tidy local Markdown archive.</h1>
-          <p className="hero__body">
-            You handle login, group selection, and scrolling. After the feed finishes loading, the browser script exports
-            the already triggered <code>topics?scope=all</code> list URLs. The backend then pulls every list JSON,
-            merges them, dedupes by topic ID, and writes Markdown files locally.
+    <div className="console-shell">
+      <header className="hero-banner">
+        <div className="hero-banner__copy">
+          <p className="eyebrow">知识星球自动化控制台</p>
+          <h1>星球同步控制台</h1>
+          <p className="hero-banner__lead">
+            登录同步、星球列表和抓取任务放在同一屏查看。先登录，再选星球，然后一键抓取或更新本地导出。
           </p>
+
+          <div className="hero-banner__status-row">
+            <InfoChip label="登录状态" value={authStatus?.loggedIn ? '已登录' : '未登录'} tone={authStatus?.loggedIn ? 'good' : 'warn'} />
+            <InfoChip label="最近同步时间" value={recentSyncText} tone="neutral" />
+            <InfoChip label="星球数量" value={`${groupCards.length}`} tone="neutral" />
+          </div>
+
+          <p className="hero-banner__subtle">{authStatus?.source ? `同步来源：${authStatus.source}` : '先完成登录同步，再刷新星球列表。'}</p>
         </div>
 
-        <div className="hero__metrics">
-          <MetricCard label="Imported Topics" value={`${readyCount}`} hint="Ready for download" />
-          <MetricCard label="Duplicates Removed" value={`${importResult.duplicatesRemoved}`} hint="Auto-deduped" />
-          <MetricCard
-            label="Runtime Status"
-            value={configStatus?.ready ? 'READY' : 'WAIT'}
-            hint={configStatus?.ready ? 'Secrets loaded' : 'Need .env'}
-          />
+        <div className="hero-banner__actions">
+          <button className="button" onClick={() => void handleLoginSync()} disabled={pendingAction === 'auth'}>
+            {pendingAction === 'auth' ? '正在同步...' : authStatus?.loggedIn ? '重新同步' : '登录知识星球'}
+          </button>
+          <button className="button button--ghost" onClick={() => void refreshGroupCards()} disabled={pendingAction === 'groups'}>
+            {pendingAction === 'groups' ? '正在刷新...' : '刷新星球列表'}
+          </button>
+          <button className="button button--ghost" onClick={() => void handleOpenOutput()} disabled={pendingAction === 'output'}>
+            {pendingAction === 'output' ? '正在打开...' : '打开导出目录'}
+          </button>
         </div>
       </header>
 
-      <main className="grid">
-        <section className="panel panel--accent">
+      <main className="console-grid">
+        <section className="panel panel--list">
           <div className="panel__header">
             <div>
-              <p className="panel__kicker">Step 1</p>
-              <h2>Browser extractor</h2>
+              <p className="panel__kicker">星球列表</p>
+              <h2>我加入的星球 / 我创建或管理的星球</h2>
             </div>
-            <button className="button button--ghost" onClick={() => void handleCopyScript()}>
-              {pendingAction === 'copy' ? 'Copying...' : 'Copy console script'}
+
+            <div className="panel__tools">
+              <label className="field">
+                <span>搜索</span>
+                <input
+                  type="search"
+                  value={groupSearch}
+                  onChange={(event) => setGroupSearch(event.target.value)}
+                  placeholder="输入星球名称、简介或星球ID"
+                />
+              </label>
+
+              <label className="field">
+                <span>排序</span>
+                <select value={groupSort} onChange={(event) => setGroupSort(event.target.value as GroupSort)}>
+                  <option value="priority">优先显示可更新</option>
+                  <option value="name">按名称</option>
+                  <option value="recentExport">按最近导出</option>
+                </select>
+              </label>
+            </div>
+          </div>
+
+          <div className="tabs">
+            <button className={`tab ${activeTab === 'joined' ? 'tab--active' : ''}`} onClick={() => setActiveTab('joined')}>
+              我加入的星球 <span>{joinedCount}</span>
+            </button>
+            <button className={`tab ${activeTab === 'managed' ? 'tab--active' : ''}`} onClick={() => setActiveTab('managed')}>
+              我创建或管理的星球 <span>{managedCount}</span>
             </button>
           </div>
 
-          <ol className="steps">
-            <li>Open ZSXQ, log in, choose the target group, and scroll until all posts are visible.</li>
-            <li>Press `F12`, paste the script into the browser Console, and run it once.</li>
-            <li>The script exports the already triggered <code>topics?scope=all</code> request URLs whenever they are available.</li>
-            <li>If the current page history is empty, the same script auto-installs a recorder for later scroll-triggered requests.</li>
-            <li>Run the same script again after a little more scrolling to export the accumulated URL array.</li>
-            <li>Paste that URL array here.</li>
-            <li>The backend automatically loads every list URL, merges the returned JSON, and removes duplicates.</li>
-            <li>Raw Response JSON from Network still works as a fallback if you ever need it.</li>
-          </ol>
+          {visibleGroupCards.length > 0 ? (
+            <div className="card-grid">
+              {visibleGroupCards.map((card) => {
+                const stateText = resolveGroupState(card)
+                const statusTone = getStateTone(stateText)
+                const isSyncing = pendingAction === `sync:${card.groupId}`
+                const isOpening = pendingAction === `open:${card.groupId}`
 
-          <textarea className="codebox" value={extractorScript} readOnly spellCheck={false} />
+                return (
+                  <article
+                    key={card.groupId}
+                    className={`group-card ${activeGroupTask?.groupId === card.groupId ? 'group-card--active' : ''}`}
+                  >
+                    <div className="group-card__top">
+                      <div>
+                        <h3>{card.name}</h3>
+                        <p>{card.description || '暂无简介'}</p>
+                      </div>
+                      <StatusPill label="状态" value={stateText} tone={statusTone} />
+                    </div>
+
+                    <div className="group-card__meta">
+                      <MetaRow label="星球ID" value={card.groupId} />
+                      <MetaRow label="本地帖子数" value={formatCount(card.localTopicCount)} />
+                      <MetaRow label="线上帖子数" value={formatCount(card.remoteTopicCount, true)} />
+                      <MetaRow label="上次导出时间" value={formatDateTime(card.exportedAt ?? card.localLatestTime)} />
+                    </div>
+
+                    <div className="group-card__actions">
+                      <button className="button" onClick={() => void handleSyncGroup(card)} disabled={Boolean(isSyncing)}>
+                        {isSyncing ? '抓取中...' : stateText === '未下载' ? '抓取' : '更新'}
+                      </button>
+                      {card.localHomePath ? (
+                        <button className="button button--ghost" onClick={() => void handleOpenLocalHome(card)} disabled={Boolean(isOpening)}>
+                          {isOpening ? '正在打开...' : '打开本地主页'}
+                        </button>
+                      ) : (
+                        <button className="button button--ghost" disabled>
+                          暂无本地主页
+                        </button>
+                      )}
+                    </div>
+                  </article>
+                )
+              })}
+            </div>
+          ) : (
+            <EmptyState title="没有找到星球" description="试试换个关键词，或者刷新一次星球列表。" />
+          )}
         </section>
 
-        <section className="panel">
+        <section className="panel panel--task">
           <div className="panel__header">
             <div>
-              <p className="panel__kicker">Step 2</p>
-              <h2>Import topic payload</h2>
+              <p className="panel__kicker">任务区</p>
+              <h2>当前抓取任务</h2>
             </div>
-            <button className="button" onClick={() => void handleImport()}>
-              {pendingAction === 'import' ? 'Parsing...' : 'Parse and preview'}
-            </button>
+            <StatusPill label="任务状态" value={taskStatusText} tone={taskStatusTone} />
           </div>
 
-          <textarea
-            className="pastebox"
-            value={rawInput}
-            onChange={(event) => setRawInput(event.target.value)}
-            placeholder="Paste the browser script's URL array here. Raw resp_data.topics JSON and direct topic URLs also still work."
-          />
-
-          <div className="status-row">
-            <StatusPill label="Valid" value={`${importResult.topics.length}`} tone="good" />
-            <StatusPill label="Invalid" value={`${importResult.invalidItems.length}`} tone="warn" />
-            <StatusPill label="Duplicates" value={`${importResult.duplicatesRemoved}`} tone="neutral" />
-          </div>
-
-          <PreviewList title="Preview: first 8 topics" emptyText="No parsed topics yet.">
-            {importResult.topics.slice(0, 8).map((topic) => (
-              <li key={topic.topicId}>
-                <strong>{topic.topicId}</strong>
-                <span>{topic.titleHint ?? topic.url ?? 'No title hint available.'}</span>
-              </li>
-            ))}
-          </PreviewList>
-
-          <PreviewList title="Invalid items" emptyText="No invalid rows were detected.">
-            {importResult.invalidItems.slice(0, 8).map((item, index) => (
-              <li key={`${item.raw}-${index}`}>
-                <strong>{item.reason}</strong>
-                <span>{item.raw}</span>
-              </li>
-            ))}
-          </PreviewList>
-        </section>
-
-        <section className="panel">
-          <div className="panel__header">
-            <div>
-              <p className="panel__kicker">Step 3</p>
-              <h2>Runtime secrets and output</h2>
-            </div>
-            <button className="button button--ghost" onClick={() => void refreshConfig()}>
-              Refresh status
-            </button>
-          </div>
-
-          <div className="config-card">
-            <p>Output directory</p>
-            <strong>{configStatus?.outputDir ?? 'Loading...'}</strong>
-          </div>
-
-          <div className="config-card">
-            <p>Target group ID</p>
-            <strong>{configStatus?.groupId ?? 'Not configured'}</strong>
-          </div>
-
-          <div className="config-card">
-            <p>Missing variables</p>
-            <strong>
-              {configStatus?.missing.length
-                ? configStatus.missing.join(', ')
-                : 'ZSXQ_ACCESS_TOKEN / ZSXQ_GROUP_ID (session optional)'}
-            </strong>
-          </div>
-
-          <div className="config-card">
-            <p>Login sync</p>
-            <strong>{authStatus?.loggedIn ? '已同步登录态' : '未同步登录态'}</strong>
-            <span className="config-card__subtle">
-              {authSession?.status === 'running'
-                ? '登录窗口已打开，请在弹出的浏览器里完成知识星球登录。'
-                : authSession?.status === 'failed'
-                  ? authSession.error ?? '登录同步失败，请重试。'
-                  : authStatus?.updatedAt
-                    ? `最近同步：${new Date(authStatus.updatedAt).toLocaleString()}`
-                    : '点击按钮后会打开一个受控浏览器窗口，并自动同步 cookie。'}
-            </span>
-          </div>
-
-          <div className="action-row">
-            <button className="button" disabled={!canStart} onClick={() => void handleDownload()}>
-              {pendingAction === 'download' ? 'Starting...' : 'Start batch download'}
-            </button>
-            <button className="button button--ghost" onClick={() => void handleLoginSync()}>
-              {pendingAction === 'auth'
-                ? '启动中...'
-                : authStatus?.loggedIn
-                  ? '重新同步登录'
-                  : '登录知识星球'}
-            </button>
-            <button className="button button--ghost" onClick={() => void handleOpenOutput()}>
-              Open output folder
-            </button>
-          </div>
-
-          <p className="caption">登录态优先从本地运行态凭证读取，`.env` 继续作为兜底，不会在页面里展示明文 cookie。</p>
-        </section>
-
-        <section className="panel panel--wide">
-          <div className="panel__header">
-            <div>
-              <p className="panel__kicker">Step 4</p>
-              <h2>Job progress</h2>
-            </div>
-            {activeJob ? <span className={`job-badge job-badge--${activeJob.status}`}>{activeJob.status}</span> : null}
-          </div>
-
-          {activeJob ? (
+          {activeGroupTask ? (
             <>
-              <div className="progress">
-                <div className="progress__fill" style={{ width: `${progressPercent}%` }} />
+              <div className="task-summary">
+                <div>
+                  <p>当前星球</p>
+                  <strong>{activeGroupTask.groupName}</strong>
+                  <span>星球ID：{activeGroupTask.groupId}</span>
+                  <span>任务编号：{activeGroupTask.jobId}</span>
+                </div>
+
+                <div className="task-summary__meta">
+                  <InfoChip label="完成进度" value={taskSnapshot ? `${taskSnapshot.completed}/${taskSnapshot.total}` : '等待中'} tone="neutral" />
+                  <InfoChip label="成功" value={taskSnapshot ? `${taskSnapshot.successful}` : '0'} tone="good" />
+                  <InfoChip label="失败" value={taskSnapshot ? `${taskSnapshot.failed}` : '0'} tone="warn" />
+                </div>
               </div>
 
-              <div className="status-row">
-                <StatusPill label="Completed" value={`${activeJob.completed}/${activeJob.total}`} tone="neutral" />
-                <StatusPill label="Success" value={`${activeJob.successful}`} tone="good" />
-                <StatusPill label="Failed" value={`${activeJob.failed}`} tone="warn" />
+              <div className="progress-bar" aria-label="任务进度">
+                <div className="progress-bar__fill" style={{ width: `${progressPercent}%` }} />
               </div>
 
-              {activeJob.error ? <p className="error-box">{activeJob.error}</p> : null}
+              <div className="task-stats">
+                <StatCard label="开始时间" value={formatDateTime(taskSnapshot?.startedAt)} />
+                <StatCard label="结束时间" value={formatDateTime(taskSnapshot?.endedAt)} />
+                <StatCard label="导出目录" value={taskSnapshot?.outputDir ?? '等待任务返回'} />
+              </div>
 
-              <PreviewList title="Latest results" emptyText="Results will appear here as the job progresses.">
-                {activeJob.results.slice(-10).reverse().map((result) => (
-                  <li key={`${result.topicId}-${result.status}`}>
-                    <strong>{result.title ?? result.topicId}</strong>
-                    <span>{result.status === 'success' ? result.filePath : result.reason}</span>
-                  </li>
-                ))}
-              </PreviewList>
+              <section className="task-block">
+                <h3>最近错误</h3>
+                <p className={latestError === '暂无错误' ? 'task-muted' : 'task-error'}>{latestError}</p>
+              </section>
+
+              <section className="task-block">
+                <h3>最近结果</h3>
+                {taskSnapshot?.results?.length ? (
+                  <div className="result-list">
+                    {taskSnapshot.results.slice(-8).reverse().map((result) => (
+                      <article key={`${result.topicId}-${result.status}`} className="result-row">
+                        <div>
+                          <strong>{result.title ?? result.topicId}</strong>
+                          <p>{result.status === 'success' ? '成功' : '失败'}</p>
+                        </div>
+                        <span>{result.status === 'success' ? result.filePath ?? result.htmlFilePath ?? '已生成' : result.reason ?? '未知错误'}</span>
+                      </article>
+                    ))}
+                  </div>
+                ) : (
+                  <EmptyState title="还没有结果" description="同步开始后，这里会显示每条结果和对应的错误。" compact />
+                )}
+              </section>
             </>
           ) : (
-            <p className="empty-copy">Start a download job to watch progress, failures, and output paths in real time.</p>
+            <EmptyState title="暂无任务" description='点击任意星球的“抓取”或“更新”后，这里会显示任务进度。' />
           )}
         </section>
       </main>
 
       {errorMessage ? <div className="toast">{errorMessage}</div> : null}
     </div>
-  )
-}
-
-function MetricCard(props: { label: string; value: string; hint: string }) {
-  return (
-    <article className="metric">
-      <p>{props.label}</p>
-      <strong>{props.value}</strong>
-      <span>{props.hint}</span>
-    </article>
   )
 }
 
@@ -401,15 +441,212 @@ function StatusPill(props: { label: string; value: string; tone: 'good' | 'warn'
   )
 }
 
-function PreviewList(props: { title: string; emptyText: string; children: ReactNode }) {
-  const childArray = Array.isArray(props.children) ? props.children.filter(Boolean) : [props.children].filter(Boolean)
-
+function InfoChip(props: { label: string; value: string; tone: 'good' | 'warn' | 'neutral' }) {
   return (
-    <section className="preview">
-      <h3>{props.title}</h3>
-      {childArray.length > 0 ? <ul>{props.children}</ul> : <p className="empty-copy">{props.emptyText}</p>}
-    </section>
+    <div className={`info-chip info-chip--${props.tone}`}>
+      <span>{props.label}</span>
+      <strong>{props.value}</strong>
+    </div>
   )
+}
+
+function MetaRow(props: { label: string; value: string }) {
+  return (
+    <div className="meta-row">
+      <span>{props.label}</span>
+      <strong>{props.value}</strong>
+    </div>
+  )
+}
+
+function StatCard(props: { label: string; value: string }) {
+  return (
+    <div className="stat-card">
+      <span>{props.label}</span>
+      <strong>{props.value}</strong>
+    </div>
+  )
+}
+
+function EmptyState(props: { title: string; description: string; compact?: boolean }) {
+  return (
+    <div className={`empty-state ${props.compact ? 'empty-state--compact' : ''}`}>
+      <strong>{props.title}</strong>
+      <p>{props.description}</p>
+    </div>
+  )
+}
+
+function compareGroupCards(left: GroupStatusCard, right: GroupStatusCard, sort: GroupSort): number {
+  if (sort === 'name') {
+    return left.name.localeCompare(right.name, 'zh-Hans-CN')
+  }
+
+  if (sort === 'recentExport') {
+    const rightTime = toSortTime(right.exportedAt ?? right.localLatestTime)
+    const leftTime = toSortTime(left.exportedAt ?? left.localLatestTime)
+    if (rightTime !== leftTime) {
+      return rightTime - leftTime
+    }
+
+    return left.name.localeCompare(right.name, 'zh-Hans-CN')
+  }
+
+  const leftPriority = getStatePriority(resolveGroupState(left))
+  const rightPriority = getStatePriority(resolveGroupState(right))
+  if (leftPriority !== rightPriority) {
+    return leftPriority - rightPriority
+  }
+
+  return left.name.localeCompare(right.name, 'zh-Hans-CN')
+}
+
+function flattenGroupCards(response: GroupStatusResponse): GroupStatusCard[] {
+  return [...response.joined, ...response.managed]
+}
+
+function toSortTime(value?: string): number {
+  if (!value) {
+    return 0
+  }
+
+  const date = new Date(value)
+  return Number.isNaN(date.getTime()) ? 0 : date.getTime()
+}
+
+function resolveGroupState(card: GroupStatusCard): string {
+  if (card.state === '未下载' || card.state === '已下载' || card.state === '可更新' || card.state === '已最新') {
+    return card.state
+  }
+
+  if (!card.exportedAt && !card.localLatestTime && (card.localTopicCount ?? 0) === 0) {
+    return '未下载'
+  }
+
+  if (typeof card.remoteTopicCount === 'number' && card.remoteTopicCount > card.localTopicCount) {
+    return '可更新'
+  }
+
+  if (card.exportedAt || card.localLatestTime || (card.localTopicCount ?? 0) > 0) {
+    return '已下载'
+  }
+
+  return '未下载'
+}
+
+function getStateTone(state: string): 'good' | 'warn' | 'neutral' {
+  if (state === '已最新' || state === '已下载') {
+    return 'good'
+  }
+
+  if (state === '可更新' || state === '未下载') {
+    return 'warn'
+  }
+
+  return 'neutral'
+}
+
+function getStatePriority(state: string): number {
+  if (state === '可更新') {
+    return 0
+  }
+
+  if (state === '未下载') {
+    return 1
+  }
+
+  if (state === '已下载') {
+    return 2
+  }
+
+  return 3
+}
+
+function formatCount(value: number | undefined, unknownWhenMissing = false): string {
+  if (typeof value !== 'number' || Number.isNaN(value)) {
+    return unknownWhenMissing ? '未知' : '0'
+  }
+
+  return `${value}`
+}
+
+function formatDateTime(value?: string): string {
+  if (!value) {
+    return '暂无'
+  }
+
+  const date = new Date(value)
+  if (Number.isNaN(date.getTime())) {
+    return '暂无'
+  }
+
+  return new Intl.DateTimeFormat('zh-CN', {
+    dateStyle: 'medium',
+    timeStyle: 'short',
+  }).format(date)
+}
+
+function formatRecentSyncTime(authStatus: AuthStatusResponse | null, groupUpdatedAt: string | null, job: JobSnapshot | null | undefined): string {
+  const times = [authStatus?.updatedAt, groupUpdatedAt, job?.endedAt, job?.startedAt].filter((value): value is string => Boolean(value))
+  if (times.length === 0) {
+    return '暂无'
+  }
+
+  const latest = times
+    .map((value) => new Date(value))
+    .filter((date) => !Number.isNaN(date.getTime()))
+    .sort((left, right) => right.getTime() - left.getTime())[0]
+
+  return latest ? formatDateTime(latest.toISOString()) : '暂无'
+}
+
+function formatJobStatus(status: JobSnapshot['status']): string {
+  if (status === 'queued') {
+    return '排队中'
+  }
+
+  if (status === 'running') {
+    return '进行中'
+  }
+
+  if (status === 'success') {
+    return '已完成'
+  }
+
+  return '已失败'
+}
+
+function getJobTone(status: JobSnapshot['status']): 'good' | 'warn' | 'neutral' {
+  if (status === 'success') {
+    return 'good'
+  }
+
+  if (status === 'failed') {
+    return 'warn'
+  }
+
+  return 'neutral'
+}
+
+function findLatestFailedReason(results: JobSnapshot['results']): string | null {
+  const failed = [...results].reverse().find((result) => result.status === 'failed')
+  return failed?.reason ?? null
+}
+
+function resolveErrorMessage(error: unknown, fallback: string): string {
+  if (error instanceof ApiError) {
+    return error.message || fallback
+  }
+
+  if (error instanceof Error) {
+    return error.message
+  }
+
+  return fallback
+}
+
+function isNotFound(error: unknown): error is ApiError {
+  return error instanceof ApiError && error.status === 404
 }
 
 export default App

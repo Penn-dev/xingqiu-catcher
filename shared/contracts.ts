@@ -194,9 +194,15 @@ export type GroupStatusCard = {
   localLatestTime?: string
   remoteLatestTime?: string
   exportedAt?: string
+  localHomePath?: string
 }
 
 export type GroupStatusResponse = {
   joined: GroupStatusCard[]
   managed: GroupStatusCard[]
+  updatedAt?: string
+}
+
+export type GroupSyncResponse = {
+  jobId: string
 }
