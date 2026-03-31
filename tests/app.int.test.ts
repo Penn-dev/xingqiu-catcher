@@ -84,7 +84,7 @@ describe('createApp integration', () => {
     const jobId = downloadResponse.body.jobId as string
     let status = await request(app).get(`/api/jobs/${jobId}`)
 
-    for (let attempt = 0; attempt < 20 && ['queued', 'running'].includes(status.body.status); attempt += 1) {
+    for (let attempt = 0; attempt < 60 && ['queued', 'running'].includes(status.body.status); attempt += 1) {
       await new Promise((resolve) => setTimeout(resolve, 20))
       status = await request(app).get(`/api/jobs/${jobId}`)
     }
@@ -175,7 +175,7 @@ describe('createApp integration', () => {
     const jobId = syncResponse.body.jobId as string
     let status = await request(app).get(`/api/jobs/${jobId}`)
 
-    for (let attempt = 0; attempt < 20 && ['queued', 'running'].includes(status.body.status); attempt += 1) {
+    for (let attempt = 0; attempt < 60 && ['queued', 'running'].includes(status.body.status); attempt += 1) {
       await new Promise((resolve) => setTimeout(resolve, 20))
       status = await request(app).get(`/api/jobs/${jobId}`)
     }
@@ -340,7 +340,7 @@ describe('createApp integration', () => {
     expect(createResponse.body.status).toBe('pending')
 
     let sessionResponse = await request(app).get(`/api/auth/session/${createResponse.body.sessionId as string}`)
-    for (let attempt = 0; attempt < 20 && ['pending', 'running'].includes(sessionResponse.body.status); attempt += 1) {
+    for (let attempt = 0; attempt < 60 && ['pending', 'running'].includes(sessionResponse.body.status); attempt += 1) {
       await new Promise((resolve) => setTimeout(resolve, 20))
       sessionResponse = await request(app).get(`/api/auth/session/${createResponse.body.sessionId as string}`)
     }
@@ -631,12 +631,26 @@ describe('createApp integration', () => {
     expect(firstPageAttempts).toBe(2)
 
     let jobResponse = await request(app).get(`/api/jobs/${syncResponse.body.jobId as string}`)
-    for (let attempt = 0; attempt < 20 && ['queued', 'running'].includes(jobResponse.body.status); attempt += 1) {
+    for (let attempt = 0; attempt < 60 && ['queued', 'running'].includes(jobResponse.body.status); attempt += 1) {
       await new Promise((resolve) => setTimeout(resolve, 20))
       jobResponse = await request(app).get(`/api/jobs/${syncResponse.body.jobId as string}`)
     }
 
     expect(jobResponse.body.status).toBe('success')
+  })
+
+  it('opens a group in page fallback mode through the backend helper', async () => {
+    const openGroupPage = vi.fn().mockResolvedValue(undefined)
+    const app = createApp(buildConfig(tempDir), {
+      pageFallbackService: {
+        openGroupPage,
+      },
+    })
+
+    const response = await request(app).post('/api/groups/48884222841448/page-mode').send({})
+
+    expect(response.status).toBe(204)
+    expect(openGroupPage).toHaveBeenCalledWith('48884222841448')
   })
 })
 

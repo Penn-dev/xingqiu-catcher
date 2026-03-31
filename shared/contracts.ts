@@ -225,6 +225,8 @@ export const AUTOMATION_CONSOLE_API = {
   groupsStatus: '/api/groups/status',
   groupSyncPattern: '/api/groups/:groupId/sync',
   groupSync: (groupId: string) => `/api/groups/${encodeURIComponent(groupId)}/sync`,
+  groupPageModePattern: '/api/groups/:groupId/page-mode',
+  groupPageMode: (groupId: string) => `/api/groups/${encodeURIComponent(groupId)}/page-mode`,
   jobPattern: '/api/jobs/:jobId',
   job: (jobId: string) => `/api/jobs/${encodeURIComponent(jobId)}`,
   openOutput: '/api/open-output',

@@ -2,7 +2,7 @@ import { startTransition, useCallback, useEffect, useMemo, useState } from 'reac
 import './App.css'
 
 import type { AppSettings, AuthSessionResponse, AuthStatusResponse, GroupStatusCard, GroupStatusResponse, JobSnapshot } from '../shared/contracts'
-import { ApiError, fetchAppSettings, fetchAuthSession, fetchAuthStatus, fetchGroupCards, fetchJob, openFileTarget, openOutputDirectory, saveAppSettings, startAuthSession, syncGroup } from './api'
+import { ApiError, fetchAppSettings, fetchAuthSession, fetchAuthStatus, fetchGroupCards, fetchJob, openFileTarget, openGroupPageMode, openOutputDirectory, saveAppSettings, startAuthSession, syncGroup } from './api'
 import { countGroupsByState, getBatchSyncTargets } from './group-board'
 import { countFinishedTasks, countRunningTasks, getLatestTask, getPollableJobIds, mergeGroupTaskSnapshot, upsertGroupTask, type GroupTaskItem } from './task-board'
 
@@ -21,6 +21,7 @@ function App() {
   const [groupTasks, setGroupTasks] = useState<GroupTaskItem[]>([])
   const [syncingGroupIds, setSyncingGroupIds] = useState<string[]>([])
   const [openingGroupIds, setOpeningGroupIds] = useState<string[]>([])
+  const [pageModeGroupIds, setPageModeGroupIds] = useState<string[]>([])
   const [pendingAction, setPendingAction] = useState<string | null>(null)
   const [errorMessage, setErrorMessage] = useState<string | null>(null)
 
@@ -190,6 +191,7 @@ function App() {
   const joinedCount = useMemo(() => groupCards.filter((card) => card.membership === 'joined').length, [groupCards])
   const managedCount = useMemo(() => groupCards.filter((card) => card.membership === 'managed').length, [groupCards])
   const latestTask = useMemo(() => getLatestTask(groupTasks), [groupTasks])
+  const groupCardMap = useMemo(() => new Map(groupCards.map((card) => [card.groupId, card])), [groupCards])
   const latestSnapshot = latestTask?.job ?? null
   const runningTaskCount = useMemo(() => countRunningTasks(groupTasks), [groupTasks])
   const finishedTaskCount = useMemo(() => countFinishedTasks(groupTasks), [groupTasks])
@@ -329,6 +331,38 @@ function App() {
     }
   }
 
+  async function handleOpenPageMode(groupId: string) {
+    setPageModeGroupIds((current) => (current.includes(groupId) ? current : [...current, groupId]))
+    setErrorMessage(null)
+
+    try {
+      await openGroupPageMode(groupId)
+    } catch (error) {
+      setErrorMessage(resolveErrorMessage(error, '打开页面兜底模式失败。'))
+    } finally {
+      setPageModeGroupIds((current) => current.filter((currentGroupId) => currentGroupId !== groupId))
+    }
+  }
+
+  async function handleRetryTask(task: GroupTaskItem) {
+    const card = groupCardMap.get(task.groupId)
+    if (card) {
+      await handleSyncGroup(card)
+      return
+    }
+
+    const fallbackCard: GroupStatusCard = {
+      groupId: task.groupId,
+      name: task.groupName,
+      description: '',
+      membership: activeTab,
+      localTopicCount: 0,
+      state: '未下载',
+    }
+
+    await handleSyncGroup(fallbackCard)
+  }
+
   return (
     <div className="console-shell">
       <header className="hero-banner">
@@ -440,6 +474,7 @@ function App() {
                 const statusTone = getStateTone(stateText)
                 const isSyncing = syncingGroupIds.includes(card.groupId)
                 const isOpening = openingGroupIds.includes(card.groupId)
+                const isPageModeOpening = pageModeGroupIds.includes(card.groupId)
 
                 return (
                   <article key={card.groupId} className={`group-card ${isTrackedTaskGroup(groupTasks, card.groupId) ? 'group-card--active' : ''}`}>
@@ -471,6 +506,9 @@ function App() {
                           暂无本地主页
                         </button>
                       )}
+                      <button className="button button--ghost" onClick={() => void handleOpenPageMode(card.groupId)} disabled={isPageModeOpening}>
+                        {isPageModeOpening ? '正在打开...' : '页面兜底'}
+                      </button>
                     </div>
                   </article>
                 )
@@ -638,6 +676,9 @@ function App() {
                     const statusTone = snapshot ? getJobTone(snapshot.status) : 'neutral'
                     const progress = snapshot ? `${snapshot.completed}/${snapshot.total}` : '等待中'
                     const latestTaskFailure = snapshot?.error ?? findLatestFailedReason(snapshot?.results ?? [])
+                    const canRetry = !snapshot || snapshot.status === 'failed'
+                    const isRetrying = syncingGroupIds.includes(task.groupId)
+                    const isPageModeOpening = pageModeGroupIds.includes(task.groupId)
 
                     return (
                       <article key={task.jobId} className="task-list__item">
@@ -658,6 +699,15 @@ function App() {
                         <p className={`task-list__error ${latestTaskFailure ? 'task-list__error--warn' : ''}`}>
                           {latestTaskFailure ?? '暂无错误'}
                         </p>
+
+                        <div className="task-list__actions">
+                          <button className="button button--ghost" onClick={() => void handleRetryTask(task)} disabled={!canRetry || isRetrying}>
+                            {isRetrying ? '正在启动...' : '手动重试'}
+                          </button>
+                          <button className="button button--ghost" onClick={() => void handleOpenPageMode(task.groupId)} disabled={isPageModeOpening}>
+                            {isPageModeOpening ? '正在打开...' : '页面兜底'}
+                          </button>
+                        </div>
                       </article>
                     )
                   })}

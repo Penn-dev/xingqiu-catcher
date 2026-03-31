@@ -18,7 +18,7 @@ describe('group status service', () => {
   })
 
   it('marks a group as 未下载 when site.json is missing', async () => {
-    const service = createGroupStatusService(tempDir)
+    const service = createGroupStatusService(() => Promise.resolve(tempDir))
 
     const response = await service.buildGroupStatusResponse({
       joined: [buildGroup('group-1', 'joined', 5, '2026-03-31T09:00:00.000Z')],
@@ -40,7 +40,7 @@ describe('group status service', () => {
       includeIndexHtml: false,
     })
 
-    const service = createGroupStatusService(tempDir)
+    const service = createGroupStatusService(() => Promise.resolve(tempDir))
     const response = await service.buildGroupStatusResponse({
       joined: [buildGroup('group-2', 'joined', 3, '2026-03-31T09:00:00.000Z')],
       managed: [],
@@ -70,7 +70,7 @@ describe('group status service', () => {
     await fs.writeFile(path.join(tempDir, 'group-3', 'search-index.json'), '{broken', 'utf8')
     await fs.writeFile(path.join(tempDir, 'group-3', 'index.html'), '<!doctype html>', 'utf8')
 
-    const service = createGroupStatusService(tempDir)
+    const service = createGroupStatusService(() => Promise.resolve(tempDir))
     const response = await service.buildGroupStatusResponse({
       joined: [buildGroup('group-3', 'joined', 2, '2026-03-31T09:00:00.000Z')],
       managed: [],
@@ -94,7 +94,7 @@ describe('group status service', () => {
       ],
     })
 
-    const service = createGroupStatusService(tempDir)
+    const service = createGroupStatusService(() => Promise.resolve(tempDir))
     const response = await service.buildGroupStatusResponse({
       joined: [buildGroup('group-4', 'joined', 3, '2026-03-31T11:00:00.000Z')],
       managed: [],
@@ -121,7 +121,7 @@ describe('group status service', () => {
       ],
     })
 
-    const service = createGroupStatusService(tempDir)
+    const service = createGroupStatusService(() => Promise.resolve(tempDir))
     const response = await service.buildGroupStatusResponse({
       joined: [buildGroup('group-5', 'joined', 4)],
       managed: [],
@@ -148,7 +148,7 @@ describe('group status service', () => {
       ],
     })
 
-    const service = createGroupStatusService(tempDir)
+    const service = createGroupStatusService(() => Promise.resolve(tempDir))
     const response = await service.buildGroupStatusResponse({
       joined: [],
       managed: [buildGroup('group-6', 'managed', 4, '2026-03-31T10:00:00.000Z')],
@@ -173,7 +173,7 @@ describe('group status service', () => {
       ],
     })
 
-    const service = createGroupStatusService(tempDir)
+    const service = createGroupStatusService(() => Promise.resolve(tempDir))
     const response = await service.buildGroupStatusResponse({
       joined: [buildGroup('group-7', 'joined', undefined, '2026-03-31T10:00:00.000Z')],
       managed: [],
@@ -186,6 +186,28 @@ describe('group status service', () => {
       remoteLatestTime: '2026-03-31T10:00:00.000Z',
     })
     expect(response.joined[0].remoteTopicCount).toBeUndefined()
+  })
+
+  it('reads local status from the configured html output root instead of the legacy output root', async () => {
+    const htmlRoot = path.join(tempDir, 'html-root')
+    const legacyRoot = path.join(tempDir, 'legacy-root')
+    await writeLocalExport(htmlRoot, 'group-8', {
+      total: 1,
+      exportedAt: '2026-03-31T10:00:00.000Z',
+      searchIndex: [{ publishTime: '2026-03-31T10:00:00.000Z' }],
+    })
+
+    const service = createGroupStatusService(() => Promise.resolve(htmlRoot))
+    const response = await service.buildGroupStatusResponse({
+      joined: [buildGroup('group-8', 'joined', 1, '2026-03-31T10:00:00.000Z')],
+      managed: [],
+    })
+
+    expect(response.joined[0].localHomePath).toBe(path.join(htmlRoot, 'group-8', 'index.html'))
+    expect(response.joined[0].state).toBe('已最新')
+
+    await fs.mkdir(path.join(legacyRoot, 'group-8'), { recursive: true })
+    expect(response.joined[0].localHomePath).not.toBe(path.join(legacyRoot, 'group-8', 'index.html'))
   })
 })
 

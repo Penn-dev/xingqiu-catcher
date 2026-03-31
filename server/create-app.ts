@@ -14,6 +14,7 @@ import { createGroupSyncService } from './services/group-sync.js'
 import { normalizeImportedTopics, extractGroupTopicsApiUrls, GROUP_TOPICS_URL_MARKER } from './services/import-normalizer.js'
 import { createJobRunner } from './services/job-runner.js'
 import { createLoginSyncService, type LoginSyncService } from './services/login-sync.js'
+import { createPageFallbackService, type PageFallbackService } from './services/page-fallback.js'
 import { createZsxqClient } from './services/zsxq-client.js'
 import { AUTOMATION_CONSOLE_API, type ImportedTopic } from '../shared/contracts.js'
 
@@ -105,6 +106,7 @@ const prefetchedTopicSchema = z.object({
 
 type CreateAppOptions = {
   loginSyncService?: LoginSyncService
+  pageFallbackService?: PageFallbackService
   groupSyncRetryDelayMs?: number
 }
 
@@ -113,7 +115,6 @@ export function createApp(config: RuntimeConfig = readConfig(), options: CreateA
   const jobRunner = createJobRunner(config)
   const zsxqClient = createZsxqClient(config)
   const groupDiscoveryService = createGroupDiscoveryService(config)
-  const groupStatusService = createGroupStatusService(config.outputDir)
   const appSettingsDefaults = config.appSettings ?? {
     preserveLogin: true,
     maxConcurrentGroups: 2,
@@ -135,6 +136,12 @@ export function createApp(config: RuntimeConfig = readConfig(), options: CreateA
         config.zsxq.sessionId = credentials.sessionId
       },
     })
+  const pageFallbackService =
+    options.pageFallbackService ??
+    createPageFallbackService({
+      credentialsFilePath: runtimeCredentialsPath,
+    })
+  const groupStatusService = createGroupStatusService(async () => (await appSettingsService.read()).htmlOutputDir)
   const groupSyncService = createGroupSyncService(buildGroupTopicPageFetcher(config, zsxqClient), {
     readSettings: () => appSettingsService.read(),
     retryDelayMs: options.groupSyncRetryDelayMs,
@@ -229,6 +236,20 @@ export function createApp(config: RuntimeConfig = readConfig(), options: CreateA
       })
 
       response.status(202).json({ jobId })
+    } catch (error) {
+      next(error)
+    }
+  })
+
+  app.post(AUTOMATION_CONSOLE_API.groupPageModePattern, async (request, response, next) => {
+    try {
+      const paramsSchema = z.object({
+        groupId: z.string().regex(/^\d+$/, 'groupId must contain digits only'),
+      })
+
+      const params = paramsSchema.parse(request.params)
+      await pageFallbackService.openGroupPage(params.groupId)
+      response.status(204).send()
     } catch (error) {
       next(error)
     }

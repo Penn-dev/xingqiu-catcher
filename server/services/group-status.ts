@@ -16,16 +16,19 @@ type LocalSnapshot = {
   exportedAt?: string
 }
 
-export function createGroupStatusService(outputDir: string) {
+type ResolveHtmlOutputRoot = string | (() => Promise<string>)
+
+export function createGroupStatusService(resolveHtmlOutputRoot: ResolveHtmlOutputRoot) {
   async function buildGroupStatusResponse(groups: GroupDiscoveryResponse): Promise<GroupStatusResponse> {
+    const htmlOutputRoot = await getHtmlOutputRoot(resolveHtmlOutputRoot)
     return {
-      joined: await Promise.all(groups.joined.map((group) => buildGroupStatusCard(group))),
-      managed: await Promise.all(groups.managed.map((group) => buildGroupStatusCard(group))),
+      joined: await Promise.all(groups.joined.map((group) => buildGroupStatusCard(group, htmlOutputRoot))),
+      managed: await Promise.all(groups.managed.map((group) => buildGroupStatusCard(group, htmlOutputRoot))),
     }
   }
 
-  async function buildGroupStatusCard(group: AutomationConsoleGroup): Promise<GroupStatusCard> {
-    const localSnapshot = await readLocalSnapshot(outputDir, group.groupId)
+  async function buildGroupStatusCard(group: AutomationConsoleGroup, htmlOutputRoot: string): Promise<GroupStatusCard> {
+    const localSnapshot = await readLocalSnapshot(htmlOutputRoot, group.groupId)
     if (!localSnapshot) {
       return {
         groupId: group.groupId,
@@ -50,11 +53,15 @@ export function createGroupStatusService(outputDir: string) {
       localLatestTime: localSnapshot.latestTime,
       remoteLatestTime: group.remoteLatestTime,
       exportedAt: localSnapshot.exportedAt,
-      localHomePath: path.join(outputDir, group.groupId, 'index.html'),
+      localHomePath: path.join(htmlOutputRoot, group.groupId, 'index.html'),
     }
   }
 
   return { buildGroupStatusResponse }
+}
+
+async function getHtmlOutputRoot(resolveHtmlOutputRoot: ResolveHtmlOutputRoot): Promise<string> {
+  return typeof resolveHtmlOutputRoot === 'function' ? resolveHtmlOutputRoot() : resolveHtmlOutputRoot
 }
 
 async function readLocalSnapshot(outputDir: string, groupId: string): Promise<LocalSnapshot | null> {

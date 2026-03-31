@@ -113,6 +113,13 @@ export function syncGroup(
   })
 }
 
+export function openGroupPageMode(groupId: string): Promise<void> {
+  return requestJson<void>(AUTOMATION_CONSOLE_API.groupPageMode(groupId), {
+    method: 'POST',
+    body: JSON.stringify({}),
+  })
+}
+
 export function importTopics(rawInput: string): Promise<ImportTopicsResponse> {
   return requestJson<ImportTopicsResponse>('/api/import-topics', {
     method: 'POST',
