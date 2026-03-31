@@ -172,9 +172,31 @@ export type AutomationConsoleGroup = {
   name: string
   description: string
   membership: 'joined' | 'managed'
+  topicCount?: number
+  remoteLatestTime?: string
 }
 
 export type GroupDiscoveryResponse = {
   joined: AutomationConsoleGroup[]
   managed: AutomationConsoleGroup[]
+}
+
+export type GroupLocalState = '未下载' | '已下载' | '可更新' | '已最新'
+
+export type GroupStatusCard = {
+  groupId: string
+  name: string
+  description: string
+  membership: 'joined' | 'managed'
+  localTopicCount: number
+  remoteTopicCount?: number
+  state: GroupLocalState
+  localLatestTime?: string
+  remoteLatestTime?: string
+  exportedAt?: string
+}
+
+export type GroupStatusResponse = {
+  joined: GroupStatusCard[]
+  managed: GroupStatusCard[]
 }

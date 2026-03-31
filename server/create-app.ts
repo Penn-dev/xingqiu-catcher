@@ -8,6 +8,7 @@ import { z } from 'zod'
 
 import { readConfig, getMissingEnv, type RuntimeConfig } from './config.js'
 import { createGroupDiscoveryService } from './services/group-discovery.js'
+import { createGroupStatusService } from './services/group-status.js'
 import { normalizeImportedTopics, extractGroupTopicsApiUrls, GROUP_TOPICS_URL_MARKER } from './services/import-normalizer.js'
 import { createJobRunner } from './services/job-runner.js'
 import { createLoginSyncService, type LoginSyncService } from './services/login-sync.js'
@@ -109,6 +110,7 @@ export function createApp(config: RuntimeConfig = readConfig(), options: CreateA
   const jobRunner = createJobRunner(config)
   const zsxqClient = createZsxqClient(config)
   const groupDiscoveryService = createGroupDiscoveryService(config)
+  const groupStatusService = createGroupStatusService(config.outputDir)
   const runtimeCredentialsPath = config.runtimeCredentialsPath ?? path.resolve(process.cwd(), '.local', 'credentials.json')
   const loginSyncService =
     options.loginSyncService ??
@@ -231,6 +233,15 @@ export function createApp(config: RuntimeConfig = readConfig(), options: CreateA
     }
   })
 
+  app.get('/api/groups/status', async (_request, response, next) => {
+    try {
+      const groups = await groupDiscoveryService.listGroups()
+      response.json(await groupStatusService.buildGroupStatusResponse(groups))
+    } catch (error) {
+      next(error)
+    }
+  })
+
   app.post('/api/auth/session', async (_request, response, next) => {
     try {
       const session = loginSyncService.createSession()
@@ -260,7 +271,15 @@ export function createApp(config: RuntimeConfig = readConfig(), options: CreateA
   app.use((error: unknown, _request: express.Request, response: express.Response, next: express.NextFunction) => {
     void next
     const message = error instanceof Error ? error.message : 'Unexpected server error.'
-    response.status(400).json({ message })
+    const statusCode =
+      typeof error === 'object' &&
+      error !== null &&
+      'statusCode' in error &&
+      typeof (error as { statusCode?: unknown }).statusCode === 'number'
+        ? (error as { statusCode: number }).statusCode
+        : 400
+
+    response.status(statusCode).json({ message })
   })
 
   return app

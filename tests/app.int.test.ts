@@ -257,4 +257,204 @@ describe('createApp integration', () => {
     expect(response.body.joined.map((group: { groupId: string }) => group.groupId)).toEqual(['1'])
     expect(response.body.managed.map((group: { groupId: string }) => group.groupId)).toEqual(['2'])
   })
+
+  it('returns combined status cards for joined and managed groups', async () => {
+    global.fetch = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          resp_data: {
+            groups: [
+              {
+                group_id: 'group-1',
+                name: 'Joined group',
+                role: 'member',
+                description: 'A',
+                topic_count: 2,
+                latest_topic_time: '2026-03-31T10:00:00.000Z',
+              },
+              {
+                group_id: 'group-2',
+                name: 'Managed group',
+                role: 'admin',
+                description: 'B',
+                topic_count: 4,
+              },
+              {
+                group_id: 'group-3',
+                name: 'Undownloaded group',
+                role: 'member',
+                description: 'C',
+                topic_count: 1,
+                latest_topic_time: '2026-03-31T11:00:00.000Z',
+              },
+              {
+                group_id: 'group-4',
+                name: 'Time only group',
+                role: 'member',
+                description: 'D',
+                latest_topic_time: '2026-03-31T10:00:00.000Z',
+              },
+            ],
+          },
+        }),
+        {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        },
+      ),
+    )
+
+    await writeLocalExport(tempDir, 'group-1', {
+      total: 2,
+      exportedAt: '2026-03-31T10:00:00.000Z',
+      searchIndexTimes: ['2026-03-31T09:00:00.000Z', '2026-03-31T10:00:00.000Z'],
+    })
+    await writeLocalExport(tempDir, 'group-2', {
+      total: 4,
+      exportedAt: '2026-03-31T10:00:00.000Z',
+      searchIndexTimes: ['2026-03-31T07:00:00.000Z', '2026-03-31T08:00:00.000Z', '2026-03-31T09:00:00.000Z', '2026-03-31T10:00:00.000Z'],
+    })
+    await writeLocalExport(tempDir, 'group-4', {
+      total: 2,
+      exportedAt: '2026-03-31T10:00:00.000Z',
+      searchIndexTimes: ['2026-03-31T09:00:00.000Z', '2026-03-31T10:00:00.000Z'],
+    })
+
+    const config: RuntimeConfig = {
+      port: 8787,
+      outputDir: tempDir,
+      zsxq: {
+        accessToken: 'token',
+        sessionId: 'session',
+        groupId: 'group-1',
+        apiBaseUrl: 'https://api.zsxq.com/v2',
+        requestDelayMs: 0,
+        concurrency: 1,
+      },
+    }
+
+    const app = createApp(config)
+    const response = await request(app).get('/api/groups/status')
+
+    expect(response.status).toBe(200)
+    expect(response.body.joined).toHaveLength(3)
+    expect(response.body.joined[0]).toMatchObject({
+      groupId: 'group-1',
+      state: '已最新',
+      localTopicCount: 2,
+      remoteTopicCount: 2,
+      localLatestTime: '2026-03-31T10:00:00.000Z',
+      remoteLatestTime: '2026-03-31T10:00:00.000Z',
+    })
+    expect(response.body.joined[1]).toMatchObject({
+      groupId: 'group-3',
+      state: '未下载',
+      localTopicCount: 0,
+      remoteTopicCount: 1,
+      remoteLatestTime: '2026-03-31T11:00:00.000Z',
+    })
+    expect(response.body.joined[2]).toMatchObject({
+      groupId: 'group-4',
+      state: '已最新',
+      localTopicCount: 2,
+      localLatestTime: '2026-03-31T10:00:00.000Z',
+      remoteLatestTime: '2026-03-31T10:00:00.000Z',
+    })
+    expect(response.body.joined[2].remoteTopicCount).toBeUndefined()
+    expect(response.body.managed).toHaveLength(1)
+    expect(response.body.managed[0]).toMatchObject({
+      groupId: 'group-2',
+      state: '已下载',
+      localTopicCount: 4,
+      remoteTopicCount: 4,
+      localLatestTime: '2026-03-31T10:00:00.000Z',
+    })
+  })
+
+  it('returns 401 for /api/groups when discovery authentication fails', async () => {
+    global.fetch = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response(JSON.stringify({ message: 'auth failed' }), {
+        status: 401,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    )
+
+    const app = createApp(buildConfig(tempDir))
+    const response = await request(app).get('/api/groups')
+
+    expect(response.status).toBe(401)
+    expect(response.body.message).toContain('Authentication failed')
+  })
+
+  it('returns 429 for /api/groups/status when discovery is rate limited', async () => {
+    global.fetch = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response('too many requests from upstream', {
+        status: 429,
+        headers: { 'Content-Type': 'text/plain' },
+      }),
+    )
+
+    const app = createApp(buildConfig(tempDir))
+    const response = await request(app).get('/api/groups/status')
+
+    expect(response.status).toBe(429)
+    expect(response.body.message).toContain('Rate limited')
+  })
 })
+
+function buildConfig(outputDir: string): RuntimeConfig {
+  return {
+    port: 8787,
+    outputDir,
+    zsxq: {
+      accessToken: 'token',
+      sessionId: 'session',
+      groupId: 'group-1',
+      apiBaseUrl: 'https://api.zsxq.com/v2',
+      requestDelayMs: 0,
+      concurrency: 1,
+    },
+  }
+}
+
+async function writeLocalExport(
+  outputDir: string,
+  groupId: string,
+  options: {
+    total: number
+    exportedAt: string
+    searchIndexTimes: string[]
+  },
+) {
+  const groupDir = path.join(outputDir, groupId)
+  await fs.mkdir(groupDir, { recursive: true })
+  await fs.writeFile(
+    path.join(groupDir, 'site.json'),
+    JSON.stringify({
+      groupId,
+      groupName: groupId,
+      exportedAt: options.exportedAt,
+      total: options.total,
+      successful: options.total,
+      failed: 0,
+    }),
+    'utf8',
+  )
+  await fs.writeFile(
+    path.join(groupDir, 'search-index.json'),
+    JSON.stringify(
+      options.searchIndexTimes.map((publishTime, index) => ({
+        topicId: `${groupId}-${index + 1}`,
+        title: `Topic ${index + 1}`,
+        author: 'Author',
+        excerpt: '',
+        publishTime,
+        year: publishTime.slice(0, 4),
+        topicType: 'talk',
+        htmlPath: `./posts/${groupId}-${index + 1}.html`,
+      })),
+    ),
+    'utf8',
+  )
+  await fs.writeFile(path.join(groupDir, 'index.html'), '<!doctype html>', 'utf8')
+}

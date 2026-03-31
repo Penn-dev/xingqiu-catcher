@@ -10,13 +10,17 @@ type AuthVariant = {
   signature?: string
 }
 
+type HttpError = Error & {
+  statusCode: number
+}
+
 export function createGroupDiscoveryService(config: RuntimeConfig, fetchImpl: FetchLike = fetch) {
   async function listGroups(): Promise<GroupDiscoveryResponse> {
     const response = await fetchWithAuthVariants(fetchImpl, config)
 
     if (!response.ok) {
       const body = await safeJson(response)
-      throw new Error(`Failed to fetch groups. Status: ${response.status}. Payload: ${previewPayload(body)}`)
+      throw createHttpError(response.status, `Failed to fetch groups. Payload: ${previewPayload(body)}`)
     }
 
     const payload = (await safeJson(response)) as {
@@ -48,12 +52,12 @@ async function fetchWithAuthVariants(fetchImpl: FetchLike, config: RuntimeConfig
       })
 
       if (response.status === 429) {
-        lastError = new Error('Rate limited while loading groups.')
+        lastError = createHttpError(429, 'Rate limited while loading groups.')
         continue
       }
 
       if (response.status === 401 || response.status === 403) {
-        lastError = new Error('Authentication failed while loading groups.')
+        lastError = createHttpError(response.status, 'Authentication failed while loading groups.')
         continue
       }
 
@@ -67,7 +71,7 @@ async function fetchWithAuthVariants(fetchImpl: FetchLike, config: RuntimeConfig
     throw lastError
   }
 
-  throw new Error('Failed to load groups from ZSXQ.')
+  throw createHttpError(400, 'Failed to load groups from ZSXQ.')
 }
 
 function normalizeGroup(row: Record<string, unknown>): AutomationConsoleGroup {
@@ -75,9 +79,24 @@ function normalizeGroup(row: Record<string, unknown>): AutomationConsoleGroup {
 
   return {
     groupId: toStringValue(row.group_id ?? row.groupId ?? ''),
-    name: toStringValue(row.name ?? row.group_name ?? '未命名星球'),
+    name: toStringValue(row.name ?? row.group_name ?? ''),
     description: typeof row.description === 'string' ? row.description : '',
     membership: role === 'owner' || role === 'admin' ? 'managed' : 'joined',
+    topicCount: toOptionalNumber(
+      row.topic_count ?? row.topicCount ?? row.topics_count ?? row.topicsCount ?? row.topic_total ?? row.topicTotal,
+    ),
+    remoteLatestTime: toOptionalIsoString(
+      row.latest_topic_time ??
+        row.latestTopicTime ??
+        row.update_time ??
+        row.updated_at ??
+        row.last_update_time ??
+        row.lastUpdatedTime ??
+        row.latest_time ??
+        row.latestTime ??
+        row.last_post_time ??
+        row.lastPostTime,
+    ),
   }
 }
 
@@ -119,11 +138,23 @@ function buildAuthVariants(config: RuntimeConfig): AuthVariant[] {
   ]
 }
 
+function createHttpError(statusCode: number, message: string): HttpError {
+  const error = new Error(message) as HttpError
+  error.statusCode = statusCode
+  return error
+}
+
 async function safeJson(response: Response): Promise<unknown> {
+  const text = await response.text()
+
+  if (!text) {
+    return ''
+  }
+
   try {
-    return (await response.json()) as unknown
+    return JSON.parse(text) as unknown
   } catch {
-    return await response.text()
+    return text
   }
 }
 
@@ -142,4 +173,34 @@ function sha1(input: string): string {
 
 function toStringValue(value: unknown): string {
   return typeof value === 'string' ? value : value == null ? '' : String(value)
+}
+
+function toOptionalNumber(value: unknown): number | undefined {
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return value
+  }
+
+  if (typeof value === 'string' && value.trim()) {
+    const parsed = Number(value)
+    if (Number.isFinite(parsed)) {
+      return parsed
+    }
+  }
+
+  return undefined
+}
+
+function toOptionalIsoString(value: unknown): string | undefined {
+  if (typeof value === 'string' && value.trim()) {
+    const parsed = Date.parse(value)
+    return Number.isNaN(parsed) ? undefined : new Date(parsed).toISOString()
+  }
+
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    const milliseconds = value < 1e12 ? value * 1000 : value
+    const parsed = new Date(milliseconds)
+    return Number.isNaN(parsed.getTime()) ? undefined : parsed.toISOString()
+  }
+
+  return undefined
 }

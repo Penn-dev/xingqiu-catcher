@@ -81,4 +81,17 @@ describe('group discovery', () => {
 
     expect(result).toEqual({ joined: [], managed: [] })
   })
+
+  it('preserves readable text payloads for non-json upstream errors', async () => {
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValueOnce(
+      new Response('gateway exploded', {
+        status: 500,
+        headers: { 'Content-Type': 'text/plain' },
+      }),
+    )
+
+    const service = createGroupDiscoveryService(config, fetchImpl)
+
+    await expect(service.listGroups()).rejects.toThrow('gateway exploded')
+  })
 })
