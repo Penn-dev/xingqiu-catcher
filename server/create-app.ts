@@ -7,6 +7,7 @@ import express from 'express'
 import { z } from 'zod'
 
 import { readConfig, getMissingEnv, type RuntimeConfig } from './config.js'
+import { createGroupDiscoveryService } from './services/group-discovery.js'
 import { normalizeImportedTopics, extractGroupTopicsApiUrls, GROUP_TOPICS_URL_MARKER } from './services/import-normalizer.js'
 import { createJobRunner } from './services/job-runner.js'
 import { createLoginSyncService, type LoginSyncService } from './services/login-sync.js'
@@ -107,6 +108,7 @@ export function createApp(config: RuntimeConfig = readConfig(), options: CreateA
   const app = express()
   const jobRunner = createJobRunner(config)
   const zsxqClient = createZsxqClient(config)
+  const groupDiscoveryService = createGroupDiscoveryService(config)
   const runtimeCredentialsPath = config.runtimeCredentialsPath ?? path.resolve(process.cwd(), '.local', 'credentials.json')
   const loginSyncService =
     options.loginSyncService ??
@@ -216,6 +218,14 @@ export function createApp(config: RuntimeConfig = readConfig(), options: CreateA
   app.get('/api/auth/status', async (_request, response, next) => {
     try {
       response.json(await loginSyncService.getAuthStatus())
+    } catch (error) {
+      next(error)
+    }
+  })
+
+  app.get('/api/groups', async (_request, response, next) => {
+    try {
+      response.json(await groupDiscoveryService.listGroups())
     } catch (error) {
       next(error)
     }

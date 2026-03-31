@@ -217,4 +217,44 @@ describe('createApp integration', () => {
     expect(statusResponse.body.loggedIn).toBe(true)
     expect(statusResponse.body.sessionAvailable).toBe(true)
   })
+
+  it('returns joined and managed groups after login', async () => {
+    global.fetch = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          resp_data: {
+            groups: [
+              { group_id: '1', name: 'Joined group', role: 'member', description: 'A' },
+              { group_id: '2', name: 'Managed group', role: 'admin', description: 'B' },
+            ],
+          },
+        }),
+        {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        },
+      ),
+    )
+
+    const config: RuntimeConfig = {
+      port: 8787,
+      outputDir: tempDir,
+      zsxq: {
+        accessToken: 'token',
+        sessionId: 'session',
+        groupId: 'group-1',
+        apiBaseUrl: 'https://api.zsxq.com/v2',
+        requestDelayMs: 0,
+        concurrency: 1,
+      },
+    }
+
+    const app = createApp(config)
+
+    const response = await request(app).get('/api/groups')
+
+    expect(response.status).toBe(200)
+    expect(response.body.joined.map((group: { groupId: string }) => group.groupId)).toEqual(['1'])
+    expect(response.body.managed.map((group: { groupId: string }) => group.groupId)).toEqual(['2'])
+  })
 })

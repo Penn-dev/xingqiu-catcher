@@ -166,3 +166,15 @@ export type AuthSessionResponse = {
   updatedAt: string
   error?: string
 }
+
+export type AutomationConsoleGroup = {
+  groupId: string
+  name: string
+  description: string
+  membership: 'joined' | 'managed'
+}
+
+export type GroupDiscoveryResponse = {
+  joined: AutomationConsoleGroup[]
+  managed: AutomationConsoleGroup[]
+}
