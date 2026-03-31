@@ -100,8 +100,19 @@ function App() {
 
   useEffect(() => {
     void refreshAuthStatus()
+  }, [refreshAuthStatus])
+
+  useEffect(() => {
+    if (!authStatus?.loggedIn) {
+      startTransition(() => {
+        setGroupCards([])
+        setGroupCardsUpdatedAt(null)
+      })
+      return
+    }
+
     void refreshGroupCards()
-  }, [refreshAuthStatus, refreshGroupCards])
+  }, [authStatus?.loggedIn, refreshGroupCards])
 
   useEffect(() => {
     const sessionId = authSession?.sessionId

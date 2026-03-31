@@ -519,7 +519,7 @@ describe('createApp integration', () => {
     const response = await request(app).get('/api/groups')
 
     expect(response.status).toBe(401)
-    expect(response.body.message).toContain('Authentication failed')
+    expect(response.body.message).toContain('登录态失效')
   })
 
   it('returns 429 for /api/groups/status when discovery is rate limited', async () => {
@@ -534,7 +534,7 @@ describe('createApp integration', () => {
     const response = await request(app).get('/api/groups/status')
 
     expect(response.status).toBe(429)
-    expect(response.body.message).toContain('Rate limited')
+    expect(response.body.message).toContain('触发限流')
   })
 })
 

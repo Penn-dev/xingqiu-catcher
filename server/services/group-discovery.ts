@@ -20,7 +20,7 @@ export function createGroupDiscoveryService(config: RuntimeConfig, fetchImpl: Fe
 
     if (!response.ok) {
       const body = await safeJson(response)
-      throw createHttpError(response.status, `Failed to fetch groups. Payload: ${previewPayload(body)}`)
+      throw createHttpError(response.status, `加载星球列表失败，返回内容：${previewPayload(body)}`)
     }
 
     const payload = (await safeJson(response)) as {
@@ -52,12 +52,12 @@ async function fetchWithAuthVariants(fetchImpl: FetchLike, config: RuntimeConfig
       })
 
       if (response.status === 429) {
-        lastError = createHttpError(429, 'Rate limited while loading groups.')
+        lastError = createHttpError(429, '加载星球列表时触发限流。')
         continue
       }
 
       if (response.status === 401 || response.status === 403) {
-        lastError = createHttpError(response.status, 'Authentication failed while loading groups.')
+        lastError = createHttpError(response.status, '加载星球列表时登录态失效，请重新同步登录。')
         continue
       }
 
@@ -71,7 +71,7 @@ async function fetchWithAuthVariants(fetchImpl: FetchLike, config: RuntimeConfig
     throw lastError
   }
 
-  throw createHttpError(400, 'Failed to load groups from ZSXQ.')
+  throw createHttpError(400, '加载知识星球列表失败。')
 }
 
 function normalizeGroup(row: Record<string, unknown>): AutomationConsoleGroup {
