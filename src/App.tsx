@@ -2,10 +2,11 @@ import { startTransition, useCallback, useEffect, useMemo, useState } from 'reac
 import './App.css'
 
 import type { AppSettings, AuthSessionResponse, AuthStatusResponse, GroupStatusCard, GroupStatusResponse, JobSnapshot } from '../shared/contracts'
-import { ApiError, fetchAppSettings, fetchAuthSession, fetchAuthStatus, fetchGroupCards, fetchJob, openFileTarget, openGroupPageMode, openOutputDirectory, saveAppSettings, startAuthSession, syncGroup } from './api'
+import { ApiError, cancelJob, fetchAppSettings, fetchAuthSession, fetchAuthStatus, fetchGroupCards, fetchJob, openFileTarget, openGroupPageMode, openOutputDirectory, saveAppSettings, startAuthSession, syncGroup } from './api'
 import { formatAuthSource } from './app-ui'
 import { countGroupsByState, getBatchSyncTargets } from './group-board'
-import { countFinishedTasks, countRunningTasks, getLatestTask, getPollableJobIds, mergeGroupTaskSnapshot, upsertGroupTask, type GroupTaskItem } from './task-board'
+import { countFinishedTasks, countRunningTasks, getLatestTask, getPollableJobIds, getStoppableTasks, mergeGroupTaskSnapshot, upsertGroupTask, type GroupTaskItem } from './task-board'
+import { buildBatchConfirmMessage, formatJobPhase, resolveSyncMode } from './sync-actions'
 
 type GroupTab = 'joined' | 'managed'
 type GroupSort = 'priority' | 'name' | 'recentExport'
@@ -23,6 +24,7 @@ function App() {
   const [syncingGroupIds, setSyncingGroupIds] = useState<string[]>([])
   const [openingGroupIds, setOpeningGroupIds] = useState<string[]>([])
   const [pageModeGroupIds, setPageModeGroupIds] = useState<string[]>([])
+  const [stoppingJobIds, setStoppingJobIds] = useState<string[]>([])
   const [pendingAction, setPendingAction] = useState<string | null>(null)
   const [errorMessage, setErrorMessage] = useState<string | null>(null)
 
@@ -192,6 +194,7 @@ function App() {
   const joinedCount = useMemo(() => groupCards.filter((card) => card.membership === 'joined').length, [groupCards])
   const managedCount = useMemo(() => groupCards.filter((card) => card.membership === 'managed').length, [groupCards])
   const latestTask = useMemo(() => getLatestTask(groupTasks), [groupTasks])
+  const stoppableTasks = useMemo(() => getStoppableTasks(groupTasks), [groupTasks])
   const groupCardMap = useMemo(() => new Map(groupCards.map((card) => [card.groupId, card])), [groupCards])
   const latestSnapshot = latestTask?.job ?? null
   const runningTaskCount = useMemo(() => countRunningTasks(groupTasks), [groupTasks])
@@ -201,7 +204,11 @@ function App() {
     [authStatus, groupCardsUpdatedAt, latestSnapshot],
   )
   const taskStatusText =
-    runningTaskCount > 0 ? `进行中 ${runningTaskCount} 个` : latestSnapshot ? formatJobStatus(latestSnapshot.status) : '等待任务进度'
+    runningTaskCount > 0
+      ? `${formatJobPhase(latestSnapshot?.phase ?? 'queued')}（${runningTaskCount} 个）`
+      : latestSnapshot
+        ? formatJobStatus(latestSnapshot.status, latestSnapshot.phase)
+        : '等待任务进度'
   const taskStatusTone = runningTaskCount > 0 ? 'neutral' : latestSnapshot ? getJobTone(latestSnapshot.status) : 'neutral'
   const progressPercent = latestSnapshot ? Math.round((latestSnapshot.completed / Math.max(latestSnapshot.total, 1)) * 100) : 0
   const latestError = latestSnapshot?.error ?? findLatestFailedReason(latestSnapshot?.results ?? []) ?? '暂无错误'
@@ -262,9 +269,12 @@ function App() {
     }
 
     try {
+      const syncOptions = resolveSyncMode(card)
       const response = await syncGroup(card.groupId, {
         groupName: card.name,
         groupDescription: card.description || undefined,
+        mode: syncOptions.mode,
+        since: syncOptions.since,
       })
 
       startTransition(() => {
@@ -302,6 +312,10 @@ function App() {
       return
     }
 
+    if (!window.confirm(buildBatchConfirmMessage(mode, cards.length))) {
+      return
+    }
+
     setPendingAction(mode === 'updatable' ? 'batch-updatable' : 'batch-visible')
     setErrorMessage(null)
 
@@ -313,6 +327,50 @@ function App() {
     }
 
     setPendingAction(null)
+  }
+
+  async function handleCancelTask(task: GroupTaskItem) {
+    setStoppingJobIds((current) => (current.includes(task.jobId) ? current : [...current, task.jobId]))
+    setErrorMessage(null)
+
+    try {
+      const snapshot = await cancelJob(task.jobId)
+      startTransition(() => {
+        setGroupTasks((current) => mergeGroupTaskSnapshot(current, task.jobId, snapshot))
+      })
+      await refreshGroupCards()
+    } catch (error) {
+      setErrorMessage(resolveErrorMessage(error, '停止抓取失败。'))
+    } finally {
+      setStoppingJobIds((current) => current.filter((jobId) => jobId !== task.jobId))
+    }
+  }
+
+  async function handleCancelAllTasks() {
+    if (stoppableTasks.length === 0) {
+      return
+    }
+
+    if (!window.confirm(`即将停止 ${stoppableTasks.length} 个进行中或排队中的任务，确认继续吗？`)) {
+      return
+    }
+
+    setPendingAction('cancel-all')
+    setErrorMessage(null)
+
+    try {
+      const snapshots = await Promise.all(stoppableTasks.map((task) => cancelJob(task.jobId)))
+      startTransition(() => {
+        setGroupTasks((current) =>
+          snapshots.reduce((next, snapshot, index) => mergeGroupTaskSnapshot(next, stoppableTasks[index]!.jobId, snapshot), current),
+        )
+      })
+      await refreshGroupCards()
+    } catch (error) {
+      setErrorMessage(resolveErrorMessage(error, '全部停止失败。'))
+    } finally {
+      setPendingAction(null)
+    }
   }
 
   async function handleOpenLocalHome(card: GroupStatusCard) {
@@ -478,6 +536,7 @@ function App() {
                 const isSyncing = syncingGroupIds.includes(card.groupId)
                 const isOpening = openingGroupIds.includes(card.groupId)
                 const isPageModeOpening = pageModeGroupIds.includes(card.groupId)
+                const activeTask = getActiveTaskForGroup(groupTasks, card.groupId)
 
                 return (
                   <article key={card.groupId} className={`group-card ${isTrackedTaskGroup(groupTasks, card.groupId) ? 'group-card--active' : ''}`}>
@@ -497,9 +556,18 @@ function App() {
                     </div>
 
                     <div className="group-card__actions">
-                      <button className="button" onClick={() => void handleSyncGroup(card)} disabled={isSyncing}>
-                        {isSyncing ? '抓取中...' : stateText === '未下载' ? '抓取' : '更新'}
+                      <button className="button" onClick={() => void handleSyncGroup(card)} disabled={isSyncing || Boolean(activeTask)}>
+                        {isSyncing || activeTask ? '抓取中...' : stateText === '未下载' ? '抓取' : '更新'}
                       </button>
+                      {activeTask ? (
+                        <button
+                          className="button button--ghost"
+                          onClick={() => void handleCancelTask(activeTask)}
+                          disabled={stoppingJobIds.includes(activeTask.jobId)}
+                        >
+                          {stoppingJobIds.includes(activeTask.jobId) ? '正在停止...' : '停止抓取'}
+                        </button>
+                      ) : null}
                       {card.localHomePath ? (
                         <button className="button button--ghost" onClick={() => void handleOpenLocalHome(card)} disabled={isOpening}>
                           {isOpening ? '正在打开...' : '打开本地主页'}
@@ -640,7 +708,14 @@ function App() {
               <p className="panel__kicker">任务区</p>
               <h2>当前抓取任务</h2>
             </div>
-            <StatusPill label="任务状态" value={taskStatusText} tone={taskStatusTone} />
+            <div className="panel__header-actions">
+              <StatusPill label="任务状态" value={taskStatusText} tone={taskStatusTone} />
+              {stoppableTasks.length > 0 ? (
+                <button className="button button--ghost" onClick={() => void handleCancelAllTasks()} disabled={pendingAction === 'cancel-all'}>
+                  {pendingAction === 'cancel-all' ? '正在停止...' : '全部停止'}
+                </button>
+              ) : null}
+            </div>
           </div>
 
           {groupTasks.length > 0 ? (
@@ -675,13 +750,15 @@ function App() {
                 <div className="task-list">
                   {groupTasks.map((task) => {
                     const snapshot = task.job
-                    const statusText = snapshot ? formatJobStatus(snapshot.status) : '等待排队'
+                    const statusText = snapshot ? formatJobStatus(snapshot.status, snapshot.phase) : '等待排队'
                     const statusTone = snapshot ? getJobTone(snapshot.status) : 'neutral'
+                    const phaseText = snapshot ? formatJobPhase(snapshot.phase) : '准备任务'
                     const progress = snapshot ? `${snapshot.completed}/${snapshot.total}` : '等待中'
                     const latestTaskFailure = snapshot?.error ?? findLatestFailedReason(snapshot?.results ?? [])
                     const canRetry = !snapshot || snapshot.status === 'failed'
                     const isRetrying = syncingGroupIds.includes(task.groupId)
                     const isPageModeOpening = pageModeGroupIds.includes(task.groupId)
+                    const isStopping = stoppingJobIds.includes(task.jobId)
 
                     return (
                       <article key={task.jobId} className="task-list__item">
@@ -695,6 +772,7 @@ function App() {
 
                         <div className="task-list__meta">
                           <MetaRow label="任务编号" value={task.jobId} />
+                          <MetaRow label="当前阶段" value={phaseText} />
                           <MetaRow label="进度" value={progress} />
                           <MetaRow label="成功 / 失败" value={snapshot ? `${snapshot.successful} / ${snapshot.failed}` : '0 / 0'} />
                         </div>
@@ -704,6 +782,9 @@ function App() {
                         </p>
 
                         <div className="task-list__actions">
+                          <button className="button button--ghost" onClick={() => void handleCancelTask(task)} disabled={!snapshot || !['queued', 'running'].includes(snapshot.status) || isStopping}>
+                            {isStopping ? '正在停止...' : '停止抓取'}
+                          </button>
                           <button className="button button--ghost" onClick={() => void handleRetryTask(task)} disabled={!canRetry || isRetrying}>
                             {isRetrying ? '正在启动...' : '手动重试'}
                           </button>
@@ -920,13 +1001,17 @@ function formatRecentSyncTime(authStatus: AuthStatusResponse | null, groupUpdate
   return latest ? formatDateTime(latest.toISOString()) : '暂无'
 }
 
-function formatJobStatus(status: JobSnapshot['status']): string {
+function formatJobStatus(status: JobSnapshot['status'], phase?: JobSnapshot['phase']): string {
   if (status === 'queued') {
-    return '排队中'
+    return phase === 'waiting-slot' ? '等待并发槽位' : '排队中'
   }
 
   if (status === 'running') {
-    return '进行中'
+    return formatJobPhase(phase ?? 'downloading')
+  }
+
+  if (status === 'cancelled') {
+    return '已停止'
   }
 
   if (status === 'success') {
@@ -971,6 +1056,10 @@ function isNotFound(error: unknown): error is ApiError {
 
 function isTrackedTaskGroup(tasks: GroupTaskItem[], groupId: string): boolean {
   return tasks.some((task) => task.groupId === groupId && (!task.job || ['queued', 'running'].includes(task.job.status)))
+}
+
+function getActiveTaskForGroup(tasks: GroupTaskItem[], groupId: string): GroupTaskItem | undefined {
+  return tasks.find((task) => task.groupId === groupId && (!task.job || ['queued', 'running'].includes(task.job.status)))
 }
 
 export default App

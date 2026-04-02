@@ -127,4 +127,98 @@ describe('group sync service', () => {
     await expect(second).resolves.toEqual([{ topicId: 'group-b-topic', titleHint: 'group-b' }])
     expect(maxObserved).toBe(1)
   })
+
+  it('stops pagination early during incremental sync once a full page is no newer than local latest time', async () => {
+    const fetchTopicPage = vi
+      .fn<
+        (groupId: string, cursor?: string) => Promise<{
+          topics: ImportedTopic[]
+          nextCursor?: string
+        }>
+      >()
+      .mockResolvedValueOnce({
+        topics: [
+          { topicId: 'new-1', createTimeHint: '2026-04-02T10:00:00.000Z' },
+          { topicId: 'new-2', createTimeHint: '2026-04-01T10:00:00.000Z' },
+        ],
+        nextCursor: 'cursor-a',
+      })
+      .mockResolvedValueOnce({
+        topics: [
+          { topicId: 'old-1', createTimeHint: '2026-03-01T10:00:00.000Z' },
+          { topicId: 'old-2', createTimeHint: '2026-02-01T10:00:00.000Z' },
+        ],
+        nextCursor: 'cursor-b',
+      })
+
+    const service = createGroupSyncService(fetchTopicPage)
+    const topics = await service.fetchAllTopics('group-incremental', {
+      mode: 'incremental',
+      since: '2026-03-15T00:00:00.000Z',
+    })
+
+    expect(fetchTopicPage).toHaveBeenCalledTimes(2)
+    expect(topics.map((topic) => topic.topicId)).toEqual(['new-1', 'new-2'])
+  })
+
+  it('treats incremental sync as full sync when local latest time is unavailable', async () => {
+    const fetchTopicPage = vi
+      .fn<
+        (groupId: string, cursor?: string) => Promise<{
+          topics: ImportedTopic[]
+          nextCursor?: string
+        }>
+      >()
+      .mockResolvedValueOnce({
+        topics: [{ topicId: 'topic-1', createTimeHint: '2026-04-02T10:00:00.000Z' }],
+      })
+
+    const service = createGroupSyncService(fetchTopicPage)
+    const topics = await service.fetchAllTopics('group-fallback', {
+      mode: 'incremental',
+      since: 'invalid-date',
+    })
+
+    expect(topics.map((topic) => topic.topicId)).toEqual(['topic-1'])
+  })
+
+  it('can cancel while waiting for a concurrency slot', async () => {
+    const resolvers: Array<() => void> = []
+    let cancelled = false
+
+    const fetchTopicPage = vi.fn<
+      (groupId: string, cursor?: string) => Promise<{
+        topics: ImportedTopic[]
+        nextCursor?: string
+      }>
+    >(async (groupId) => {
+      await new Promise<void>((resolve) => {
+        resolvers.push(resolve)
+      })
+
+      return {
+        topics: [{ topicId: `${groupId}-topic` }],
+      }
+    })
+
+    const service = createGroupSyncService(fetchTopicPage, {
+      readSettings: async () => ({
+        maxConcurrentGroups: 1,
+        autoRetryCount: 0,
+      }),
+      retryDelayMs: 0,
+    })
+
+    const first = service.fetchAllTopics('group-a')
+    const second = service.fetchAllTopics('group-b', {
+      isCancelled: () => cancelled,
+    })
+
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    cancelled = true
+    resolvers.shift()?.()
+
+    await expect(first).resolves.toEqual([{ topicId: 'group-a-topic' }])
+    await expect(second).rejects.toThrow('任务已停止')
+  })
 })

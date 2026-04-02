@@ -108,7 +108,17 @@ export type DownloadRequest = {
 }
 
 export type DownloadResultStatus = 'success' | 'failed'
-export type JobStatus = 'queued' | 'running' | 'success' | 'failed'
+export type JobStatus = 'queued' | 'running' | 'success' | 'failed' | 'cancelled'
+export type JobPhase =
+  | 'queued'
+  | 'waiting-slot'
+  | 'checking-local'
+  | 'fetching-topics'
+  | 'downloading'
+  | 'writing-output'
+  | 'success'
+  | 'failed'
+  | 'cancelled'
 
 export type DownloadResult = {
   topicId: string
@@ -127,6 +137,7 @@ export type DownloadResult = {
 export type JobSnapshot = {
   jobId: string
   status: JobStatus
+  phase: JobPhase
   total: number
   completed: number
   successful: number
@@ -207,6 +218,8 @@ export type GroupSyncResponse = {
   jobId: string
 }
 
+export type GroupSyncMode = 'full' | 'incremental'
+
 export type AppSettings = {
   preserveLogin: boolean
   maxConcurrentGroups: number
@@ -225,6 +238,8 @@ export const AUTOMATION_CONSOLE_API = {
   groupsStatus: '/api/groups/status',
   groupSyncPattern: '/api/groups/:groupId/sync',
   groupSync: (groupId: string) => `/api/groups/${encodeURIComponent(groupId)}/sync`,
+  jobCancelPattern: '/api/jobs/:jobId/cancel',
+  jobCancel: (jobId: string) => `/api/jobs/${encodeURIComponent(jobId)}/cancel`,
   groupPageModePattern: '/api/groups/:groupId/page-mode',
   groupPageMode: (groupId: string) => `/api/groups/${encodeURIComponent(groupId)}/page-mode`,
   jobPattern: '/api/jobs/:jobId',

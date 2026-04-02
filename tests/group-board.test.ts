@@ -27,6 +27,7 @@ describe('group board helpers', () => {
         job: {
           jobId: 'job-2',
           status: 'running',
+          phase: 'downloading',
           total: 10,
           completed: 5,
           successful: 5,

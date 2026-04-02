@@ -7,6 +7,7 @@ import type {
   GroupStatusCard,
   GroupStatusResponse,
   GroupSyncResponse,
+  GroupSyncMode,
   ImportTopicsResponse,
   JobSnapshot,
   StartDownloadResponse,
@@ -102,14 +103,23 @@ export function fetchAuthSession(sessionId: string): Promise<AuthSessionResponse
 
 export function syncGroup(
   groupId: string,
-  payload: { groupName?: string; groupDescription?: string } = {},
+  payload: { groupName?: string; groupDescription?: string; mode?: GroupSyncMode; since?: string } = {},
 ): Promise<GroupSyncResponse> {
   return requestJson<GroupSyncResponse>(AUTOMATION_CONSOLE_API.groupSync(groupId), {
     method: 'POST',
     body: JSON.stringify({
       groupName: payload.groupName,
       groupDescription: payload.groupDescription,
+      mode: payload.mode,
+      since: payload.since,
     }),
+  })
+}
+
+export function cancelJob(jobId: string): Promise<JobSnapshot> {
+  return requestJson<JobSnapshot>(AUTOMATION_CONSOLE_API.jobCancel(jobId), {
+    method: 'POST',
+    body: JSON.stringify({}),
   })
 }
 

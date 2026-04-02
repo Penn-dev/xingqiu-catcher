@@ -8,6 +8,8 @@ export type GroupTaskItem = {
   createdAt: string
 }
 
+const ACTIVE_JOB_STATUSES: JobSnapshot['status'][] = ['queued', 'running']
+
 export function upsertGroupTask(tasks: GroupTaskItem[], nextTask: GroupTaskItem): GroupTaskItem[] {
   const remaining = tasks.filter((task) => task.jobId !== nextTask.jobId)
   return sortTasks([nextTask, ...remaining])
@@ -31,23 +33,27 @@ export function getLatestTask(tasks: GroupTaskItem[]): GroupTaskItem | null {
 }
 
 export function countRunningTasks(tasks: GroupTaskItem[]): number {
-  return tasks.filter((task) => !task.job || ['queued', 'running'].includes(task.job.status)).length
+  return tasks.filter((task) => !task.job || ACTIVE_JOB_STATUSES.includes(task.job.status)).length
 }
 
 export function countFinishedTasks(tasks: GroupTaskItem[]): number {
-  return tasks.filter((task) => Boolean(task.job) && !['queued', 'running'].includes(task.job!.status)).length
+  return tasks.filter((task) => Boolean(task.job) && !ACTIVE_JOB_STATUSES.includes(task.job!.status)).length
 }
 
 export function getPollableJobIds(tasks: GroupTaskItem[]): string[] {
   return sortTasks(tasks)
-    .filter((task) => !task.job || ['queued', 'running'].includes(task.job.status))
+    .filter((task) => !task.job || ACTIVE_JOB_STATUSES.includes(task.job.status))
     .map((task) => task.jobId)
+}
+
+export function getStoppableTasks(tasks: GroupTaskItem[]): GroupTaskItem[] {
+  return sortTasks(tasks).filter((task) => !task.job || ACTIVE_JOB_STATUSES.includes(task.job.status))
 }
 
 function sortTasks(tasks: GroupTaskItem[]): GroupTaskItem[] {
   return [...tasks].sort((left, right) => {
-    const leftPending = !left.job || ['queued', 'running'].includes(left.job.status)
-    const rightPending = !right.job || ['queued', 'running'].includes(right.job.status)
+    const leftPending = !left.job || ACTIVE_JOB_STATUSES.includes(left.job.status)
+    const rightPending = !right.job || ACTIVE_JOB_STATUSES.includes(right.job.status)
 
     if (leftPending !== rightPending) {
       return leftPending ? -1 : 1

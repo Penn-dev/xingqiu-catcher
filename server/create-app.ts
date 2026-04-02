@@ -16,7 +16,7 @@ import { createJobRunner } from './services/job-runner.js'
 import { createLoginSyncService, type LoginSyncService } from './services/login-sync.js'
 import { createPageFallbackService, type PageFallbackService } from './services/page-fallback.js'
 import { createZsxqClient } from './services/zsxq-client.js'
-import { AUTOMATION_CONSOLE_API, type ImportedTopic } from '../shared/contracts.js'
+import { AUTOMATION_CONSOLE_API, type GroupSyncMode, type ImportedTopic } from '../shared/contracts.js'
 
 const openExec = promisify(exec)
 const prefetchedTopicSchema = z.object({
@@ -227,20 +227,42 @@ export function createApp(config: RuntimeConfig = readConfig(), options: CreateA
       const bodySchema = z.object({
         groupName: z.string().optional(),
         groupDescription: z.string().optional(),
+        mode: z.enum(['full', 'incremental']).optional(),
+        since: z.string().optional(),
       })
 
       const params = paramsSchema.parse(request.params)
       const payload = bodySchema.parse(request.body)
-      const jobId = await jobRunner.startDeferred(() => groupSyncService.fetchAllTopics(params.groupId), {
+      const mode = resolveSyncMode(payload.mode, payload.since)
+      const jobId = await jobRunner.startDeferred(
+        ({ setPhase, isCancelled }) =>
+          groupSyncService.fetchAllTopics(params.groupId, {
+            mode,
+            since: payload.since,
+            isCancelled,
+            onPhaseChange: setPhase,
+          }),
+        {
         groupIdOverride: params.groupId,
         groupNameOverride: payload.groupName,
         groupDescriptionOverride: payload.groupDescription,
-      })
+        },
+      )
 
       response.status(202).json({ jobId })
     } catch (error) {
       next(error)
     }
+  })
+
+  app.post(AUTOMATION_CONSOLE_API.jobCancelPattern, (request, response) => {
+    const snapshot = jobRunner.cancel(request.params.jobId)
+    if (!snapshot) {
+      response.status(404).json({ message: '未找到任务。' })
+      return
+    }
+
+    response.json(serializeJobSnapshot(snapshot))
   })
 
   app.post(AUTOMATION_CONSOLE_API.groupPageModePattern, async (request, response, next) => {
@@ -458,4 +480,12 @@ function deriveNextCursor(createTimeHint?: string): string | undefined {
   }
 
   return new Date(time - 1).toISOString().replace('Z', '+0000')
+}
+
+function resolveSyncMode(mode: GroupSyncMode | undefined, since: string | undefined): GroupSyncMode {
+  if (mode === 'incremental' && typeof since === 'string' && since.trim()) {
+    return 'incremental'
+  }
+
+  return 'full'
 }

@@ -216,7 +216,13 @@ describe('createApp integration', () => {
 
     expect(response.status).toBe(202)
     expect(response.body.jobId).toEqual(expect.any(String))
-    expect(groupSyncService.fetchAllTopics).toHaveBeenCalledWith('42')
+    expect(groupSyncService.fetchAllTopics).toHaveBeenCalledWith(
+      '42',
+      expect.objectContaining({
+        mode: 'full',
+        since: undefined,
+      }),
+    )
     expect(releaseTopics).toBeDefined()
 
     releaseTopics!([
@@ -241,6 +247,95 @@ describe('createApp integration', () => {
     }
 
     expect(status.body.status).toBe('success')
+  })
+
+  it('passes incremental sync options to the group sync service', async () => {
+    const groupSyncService = {
+      fetchAllTopics: vi.fn(async () => [
+        {
+          topicId: 'incremental-topic',
+          prefetchedTopic: {
+            topic_id: 'incremental-topic',
+            title: 'Incremental topic',
+            create_time: '2026-03-31T10:00:00.000Z',
+            talk: {
+              text: 'Incremental body',
+              owner: { name: 'Incremental Author' },
+            },
+          },
+        },
+      ]),
+    }
+
+    const app = createApp(buildConfig(tempDir), { groupSyncService })
+    const response = await request(app).post('/api/groups/42/sync').send({
+      groupName: 'Incremental Group',
+      mode: 'incremental',
+      since: '2026-03-30T10:00:00.000Z',
+    })
+
+    expect(response.status).toBe(202)
+    expect(groupSyncService.fetchAllTopics).toHaveBeenCalledWith(
+      '42',
+      expect.objectContaining({
+        mode: 'incremental',
+        since: '2026-03-30T10:00:00.000Z',
+      }),
+    )
+
+    let status = await request(app).get(`/api/jobs/${response.body.jobId as string}`)
+    for (let attempt = 0; attempt < 60 && ['queued', 'running'].includes(status.body.status); attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      status = await request(app).get(`/api/jobs/${response.body.jobId as string}`)
+    }
+
+    expect(status.body.status).toBe('success')
+  })
+
+  it('can cancel an existing job', async () => {
+    let releaseTopics: ((topics: ImportedTopic[]) => void) | undefined
+
+    const groupSyncService = {
+      fetchAllTopics: vi.fn(
+        (_groupId: string, { isCancelled }: { isCancelled: () => boolean }) =>
+          new Promise<ImportedTopic[]>((resolve, reject) => {
+            releaseTopics = (topics) => {
+              try {
+                if (isCancelled()) {
+                  reject(new Error('任务已停止'))
+                  return
+                }
+                resolve(topics)
+              } catch (error) {
+                reject(error)
+              }
+            }
+          }),
+      ),
+    }
+
+    const app = createApp(buildConfig(tempDir), { groupSyncService: groupSyncService as never })
+    const response = await request(app).post('/api/groups/42/sync').send({ groupName: 'Cancelable Group' })
+    expect(response.status).toBe(202)
+
+    const cancelResponse = await request(app).post(`/api/jobs/${response.body.jobId as string}/cancel`).send({})
+    expect(cancelResponse.status).toBe(200)
+    expect(cancelResponse.body.phase).toBe('cancelled')
+
+    releaseTopics?.([
+      {
+        topicId: 'late-topic',
+      },
+    ])
+
+    let status = await request(app).get(`/api/jobs/${response.body.jobId as string}`)
+    for (let attempt = 0; attempt < 60 && ['queued', 'running'].includes(status.body.status); attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      status = await request(app).get(`/api/jobs/${response.body.jobId as string}`)
+    }
+
+    expect(status.body.status).toBe('cancelled')
+    expect(status.body.error).toBe('任务已停止')
   })
 
   it('returns a compact job snapshot payload for polling', async () => {

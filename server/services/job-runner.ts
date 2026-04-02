@@ -5,7 +5,13 @@ import { randomUUID } from 'node:crypto'
 import pLimit from 'p-limit'
 
 import type { RuntimeConfig } from '../config.js'
-import type { DownloadResult, ImportedTopic, JobSnapshot, LocalizedArticleReference } from '../../shared/contracts.js'
+import type {
+  DownloadResult,
+  ImportedTopic,
+  JobPhase,
+  JobSnapshot,
+  LocalizedArticleReference,
+} from '../../shared/contracts.js'
 import { assertAuthReady } from '../config.js'
 import {
   buildIndexMarkdown,
@@ -26,12 +32,25 @@ type OutputTargets = {
   markdownOutputDir: string
   htmlOutputDir: string
 }
-type TopicLoader = () => Promise<ImportedTopic[]>
+type TopicLoaderControls = {
+  jobId: string
+  setPhase: (phase: JobPhase) => void
+  isCancelled: () => boolean
+  throwIfCancelled: () => void
+}
+type TopicLoader = (controls: TopicLoaderControls) => Promise<ImportedTopic[]>
 type CreateJobRunnerOptions = {
   resolveOutputTargets?: () => Promise<OutputTargets>
 }
 
 const MAX_RECENT_JOB_RESULTS = 50
+
+class CancelledJobError extends Error {
+  constructor() {
+    super('任务已停止')
+    this.name = 'CancelledJobError'
+  }
+}
 
 export function createJobRunner(
   config: RuntimeConfig,
@@ -40,10 +59,11 @@ export function createJobRunner(
   options: CreateJobRunnerOptions = {},
 ) {
   const jobs = new Map<string, JobSnapshot>()
+  const cancelledJobs = new Set<string>()
   type JobStartOptions = GroupSiteMetadataOverrides
 
-  async function start(topics: ImportedTopic[], options: JobStartOptions = {}): Promise<string> {
-    const { jobId, siteMetadata, targets } = await createQueuedSnapshot(options)
+  async function start(topics: ImportedTopic[], startOptions: JobStartOptions = {}): Promise<string> {
+    const { jobId, siteMetadata, targets } = await createQueuedSnapshot(startOptions)
     const snapshot = jobs.get(jobId)
     if (snapshot) {
       snapshot.total = topics.length
@@ -52,14 +72,29 @@ export function createJobRunner(
     return jobId
   }
 
-  async function startDeferred(loadTopics: TopicLoader, options: JobStartOptions = {}): Promise<string> {
-    const { jobId, siteMetadata, targets } = await createQueuedSnapshot(options)
+  async function startDeferred(loadTopics: TopicLoader, startOptions: JobStartOptions = {}): Promise<string> {
+    const { jobId, siteMetadata, targets } = await createQueuedSnapshot(startOptions)
     void runDeferred(jobId, loadTopics, siteMetadata, targets)
     return jobId
   }
 
   function get(jobId: string): JobSnapshot | undefined {
     return jobs.get(jobId)
+  }
+
+  function cancel(jobId: string): JobSnapshot | undefined {
+    const snapshot = jobs.get(jobId)
+    if (!snapshot || isFinishedStatus(snapshot.status)) {
+      return snapshot
+    }
+
+    cancelledJobs.add(jobId)
+    snapshot.status = 'cancelled'
+    snapshot.phase = 'cancelled'
+    snapshot.error = '任务已停止'
+    snapshot.endedAt = new Date().toISOString()
+
+    return snapshot
   }
 
   async function run(
@@ -69,15 +104,21 @@ export function createJobRunner(
     targets: OutputTargets,
   ): Promise<void> {
     const snapshot = jobs.get(jobId)
-    if (!snapshot) {
+    if (!snapshot || isFinishedStatus(snapshot.status)) {
       return
     }
 
     snapshot.status = 'running'
+    setPhase(jobId, 'downloading')
 
     try {
+      throwIfCancelled(jobId)
+
       if (topics.length === 0) {
-        throw new Error('No topics to download.')
+        snapshot.status = 'success'
+        snapshot.phase = 'success'
+        snapshot.endedAt = new Date().toISOString()
+        return
       }
 
       await fs.mkdir(snapshot.outputDir, { recursive: true })
@@ -89,7 +130,8 @@ export function createJobRunner(
       const limit = pLimit(config.zsxq.concurrency)
       const orderedResults = topics.map((topic) =>
         limit(async () => {
-          const result = await processTopic(topic, siteMetadata, targets)
+          throwIfCancelled(jobId)
+          const result = await processTopic(jobId, topic, siteMetadata, targets)
           appendRecentResult(snapshot, result)
           snapshot.completed += 1
           if (result.status === 'success') {
@@ -102,15 +144,17 @@ export function createJobRunner(
       )
 
       const resolved = await Promise.all(orderedResults)
+      throwIfCancelled(jobId)
 
+      setPhase(jobId, 'writing-output')
       await writeIndexes(resolved, siteMetadata, targets)
+      throwIfCancelled(jobId)
 
       snapshot.status = snapshot.failed > 0 ? 'failed' : 'success'
+      snapshot.phase = snapshot.status === 'success' ? 'success' : 'failed'
       snapshot.endedAt = new Date().toISOString()
     } catch (error) {
-      snapshot.status = 'failed'
-      snapshot.error = error instanceof Error ? `Probe failed for topic ${topics[0]?.topicId ?? 'unknown'}: ${error.message}` : 'Unknown job failure.'
-      snapshot.endedAt = new Date().toISOString()
+      finalizeJobFailure(jobId, topics, error)
     }
   }
 
@@ -121,39 +165,56 @@ export function createJobRunner(
     targets: OutputTargets,
   ): Promise<void> {
     const snapshot = jobs.get(jobId)
-    if (!snapshot) {
+    if (!snapshot || isFinishedStatus(snapshot.status)) {
       return
     }
 
+    snapshot.status = 'running'
+    setPhase(jobId, 'checking-local')
+
+    const controls: TopicLoaderControls = {
+      jobId,
+      setPhase: (phase) => setPhase(jobId, phase),
+      isCancelled: () => isCancelled(jobId),
+      throwIfCancelled: () => throwIfCancelled(jobId),
+    }
+
     try {
-      const topics = await loadTopics()
+      const topics = await loadTopics(controls)
       snapshot.total = topics.length
+      throwIfCancelled(jobId)
       await run(jobId, topics, siteMetadata, targets)
     } catch (error) {
-      snapshot.status = 'failed'
-      snapshot.error = error instanceof Error ? error.message : 'Unknown job failure.'
-      snapshot.endedAt = new Date().toISOString()
+      finalizeJobFailure(jobId, [], error)
     }
   }
 
   async function processTopic(
+    jobId: string,
     topic: ImportedTopic,
     siteMetadata: ReturnType<typeof resolveGroupSiteMetadata>,
     targets: OutputTargets,
   ): Promise<DownloadResult> {
     try {
+      throwIfCancelled(jobId)
       const topicRecord = topic.prefetchedTopic
         ? normalizePrefetchedTopic(topic.prefetchedTopic, topic.topicId)
         : await fetchTopicDetail(topic)
+      throwIfCancelled(jobId)
+
       const articleSourceUrl = topicRecord.talk?.article?.article_url ?? topicRecord.talk?.article?.inline_article_url
       if (articleSourceUrl && topicRecord.talk?.article && !topicRecord.talk.article.markdown) {
         topicRecord.talk.article.markdown = await fetchInlineArticleMarkdown(articleSourceUrl)
       }
+      throwIfCancelled(jobId)
+
       let document = buildMarkdownDocument(topicRecord, topic, siteMetadata.groupId)
       const referencedArticles = await fetchReferencedArticles(document.bodyMarkdown, document.topicId, siteMetadata.groupId)
       if (referencedArticles.length > 0) {
         document = localizeReferencedArticles(document, referencedArticles)
       }
+      throwIfCancelled(jobId)
+
       const absolutePath = path.join(targets.markdownOutputDir, document.relativePath)
       const htmlDocument = buildPostHtmlDocument({ ...document, excerpt: '' }, siteMetadata)
       const absoluteHtmlPath = path.join(targets.htmlOutputDir, htmlDocument.relativePath)
@@ -171,6 +232,7 @@ export function createJobRunner(
           siteMetadata,
         ),
       )
+
       await fs.mkdir(path.dirname(absoluteHtmlPath), { recursive: true })
       await fs.mkdir(path.dirname(absolutePath), { recursive: true })
       await Promise.all([
@@ -182,6 +244,7 @@ export function createJobRunner(
           await fs.writeFile(articleAbsolutePath, articleDocument.html, 'utf8')
         }),
       ])
+      throwIfCancelled(jobId)
 
       return {
         topicId: document.topicId,
@@ -196,6 +259,10 @@ export function createJobRunner(
         htmlFilePath: absoluteHtmlPath,
       }
     } catch (error) {
+      if (error instanceof CancelledJobError) {
+        throw error
+      }
+
       return {
         topicId: topic.topicId,
         status: 'failed',
@@ -259,20 +326,69 @@ export function createJobRunner(
     await refreshLibraryHome(targets.htmlOutputDir)
   }
 
+  function setPhase(jobId: string, phase: JobPhase) {
+    const snapshot = jobs.get(jobId)
+    if (!snapshot || isFinishedStatus(snapshot.status)) {
+      return
+    }
+
+    snapshot.phase = phase
+  }
+
+  function isCancelled(jobId: string) {
+    return cancelledJobs.has(jobId)
+  }
+
+  function throwIfCancelled(jobId: string) {
+    const snapshot = jobs.get(jobId)
+    if (!snapshot) {
+      throw new CancelledJobError()
+    }
+
+    if (snapshot.status === 'cancelled' || cancelledJobs.has(jobId)) {
+      throw new CancelledJobError()
+    }
+  }
+
+  function finalizeJobFailure(jobId: string, topics: ImportedTopic[], error: unknown) {
+    const snapshot = jobs.get(jobId)
+    if (!snapshot || isFinishedStatus(snapshot.status)) {
+      return
+    }
+
+    if (error instanceof CancelledJobError) {
+      snapshot.status = 'cancelled'
+      snapshot.phase = 'cancelled'
+      snapshot.error = '任务已停止'
+      snapshot.endedAt = new Date().toISOString()
+      return
+    }
+
+    snapshot.status = 'failed'
+    snapshot.phase = 'failed'
+    snapshot.error =
+      error instanceof Error
+        ? `Probe failed for topic ${topics[0]?.topicId ?? 'unknown'}: ${error.message}`
+        : 'Unknown job failure.'
+    snapshot.endedAt = new Date().toISOString()
+  }
+
   return {
     start,
     startDeferred,
     get,
+    cancel,
   }
 
-  async function createQueuedSnapshot(options: JobStartOptions) {
+  async function createQueuedSnapshot(startOptions: JobStartOptions) {
     const jobId = randomUUID()
-    const siteMetadata = resolveGroupSiteMetadata(config, options)
+    const siteMetadata = resolveGroupSiteMetadata(config, startOptions)
     const targets = await resolveOutputTargets()
     const outputDir = path.join(targets.htmlOutputDir, siteMetadata.groupId)
     const snapshot: JobSnapshot = {
       jobId,
       status: 'queued',
+      phase: 'queued',
       total: 0,
       completed: 0,
       successful: 0,
@@ -323,20 +439,11 @@ function deriveArticleTitle(markdown: string, fallbackId: string): string {
 
 function normalizePrefetchedTopic(topic: ImportedTopic['prefetchedTopic'], fallbackTopicId: string): ZsxqTopic {
   return {
-    topic_id:
-      typeof topic?.topic_id === 'number'
-        ? String(topic.topic_id)
-        : topic?.topic_id ?? fallbackTopicId,
-    topic_uid:
-      typeof topic?.topic_uid === 'number'
-        ? String(topic.topic_uid)
-        : topic?.topic_uid,
+    topic_id: typeof topic?.topic_id === 'number' ? String(topic.topic_id) : topic?.topic_id ?? fallbackTopicId,
+    topic_uid: typeof topic?.topic_uid === 'number' ? String(topic.topic_uid) : topic?.topic_uid,
     title: topic?.title,
     type: topic?.type,
-    create_time:
-      typeof topic?.create_time === 'number'
-        ? String(topic.create_time)
-        : topic?.create_time,
+    create_time: typeof topic?.create_time === 'number' ? String(topic.create_time) : topic?.create_time,
     talk: topic?.talk,
     task: topic?.task,
     question: topic?.question,
@@ -344,4 +451,8 @@ function normalizePrefetchedTopic(topic: ImportedTopic['prefetchedTopic'], fallb
     solution: topic?.solution,
     owner: topic?.owner,
   }
+}
+
+function isFinishedStatus(status: JobSnapshot['status']) {
+  return ['success', 'failed', 'cancelled'].includes(status)
 }

@@ -158,6 +158,7 @@ describe('job runner', () => {
       const snapshot = runner.get(jobId)
       if (snapshot && !['queued', 'running'].includes(snapshot.status)) {
         expect(snapshot.status).toBe('success')
+        expect(snapshot.phase).toBe('success')
         expect(snapshot.outputDir).toBe(path.join(tempDir, '456'))
 
         const sitePath = path.join(tempDir, '456', 'site.json')
@@ -282,7 +283,8 @@ describe('job runner', () => {
 
     const initialSnapshot = runner.get(jobId)
     expect(initialSnapshot).toBeDefined()
-    expect(initialSnapshot?.status).toBe('queued')
+    expect(initialSnapshot?.status).toBe('running')
+    expect(initialSnapshot?.phase).toBe('checking-local')
     expect(initialSnapshot?.total).toBe(0)
     expect(initialSnapshot?.completed).toBe(0)
     expect(releaseTopics).toBeDefined()
@@ -306,6 +308,7 @@ describe('job runner', () => {
       const snapshot = runner.get(jobId)
       if (snapshot && !['queued', 'running'].includes(snapshot.status)) {
         expect(snapshot.status).toBe('success')
+        expect(snapshot.phase).toBe('success')
         expect(snapshot.total).toBe(1)
         return
       }
@@ -314,6 +317,78 @@ describe('job runner', () => {
     }
 
     throw new Error('deferred job did not finish in time')
+  })
+
+  it('can cancel a deferred job before topic loading completes', async () => {
+    const config: RuntimeConfig = {
+      port: 8787,
+      outputDir: tempDir,
+      zsxq: {
+        accessToken: 'token',
+        sessionId: 'session',
+        groupId: '456',
+        groupName: 'Cancelled Group',
+        apiBaseUrl: 'https://api.zsxq.com/v2',
+        requestDelayMs: 0,
+        concurrency: 1,
+      },
+    }
+
+    let releaseTopics: ((topics: ImportedTopic[]) => void) | undefined
+
+    const runner = createJobRunner(
+      config,
+      async () => {
+        throw new Error('should not fetch topic detail')
+      },
+      async () => '',
+    )
+
+    const jobId = await runner.startDeferred(
+      ({ throwIfCancelled }) =>
+        new Promise<ImportedTopic[]>((resolve, reject) => {
+          releaseTopics = (topics) => {
+            try {
+              throwIfCancelled()
+              resolve(topics)
+            } catch (error) {
+              reject(error)
+            }
+          }
+        }),
+    )
+
+    const snapshotAfterCancel = runner.cancel(jobId)
+    expect(snapshotAfterCancel?.phase).toBe('cancelled')
+
+    releaseTopics?.([
+      {
+        topicId: 'cancelled-topic',
+        prefetchedTopic: {
+          topic_id: 'cancelled-topic',
+          title: 'Cancelled topic',
+          create_time: '2026-03-31T10:00:00.000Z',
+          talk: {
+            text: 'Cancelled body',
+            owner: { name: 'Cancelled Author' },
+          },
+        },
+      },
+    ])
+
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+      const snapshot = runner.get(jobId)
+      if (snapshot && !['queued', 'running'].includes(snapshot.status)) {
+        expect(snapshot.status).toBe('cancelled')
+        expect(snapshot.phase).toBe('cancelled')
+        expect(snapshot.error).toBe('任务已停止')
+        return
+      }
+
+      await new Promise((resolve) => setTimeout(resolve, 10))
+    }
+
+    throw new Error('cancelled job did not finish in time')
   })
 
   it('keeps only a recent window of job results while preserving full progress counts', async () => {

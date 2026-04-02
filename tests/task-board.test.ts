@@ -6,6 +6,7 @@ import {
   countRunningTasks,
   getLatestTask,
   getPollableJobIds,
+  getStoppableTasks,
   mergeGroupTaskSnapshot,
   upsertGroupTask,
   type GroupTaskItem,
@@ -56,6 +57,17 @@ describe('task board helpers', () => {
     expect(next[0].createdAt).toBe('2026-03-31T11:00:00.000Z')
     expect(next[0].job?.status).toBe('queued')
   })
+
+  it('treats cancelled tasks as finished and excludes them from stoppable jobs', () => {
+    const tasks: GroupTaskItem[] = [
+      buildTask('group-1', 'job-1', buildJob('job-1', 'running'), '2026-03-31T10:00:00.000Z'),
+      buildTask('group-2', 'job-2', buildJob('job-2', 'cancelled'), '2026-03-31T11:00:00.000Z'),
+    ]
+
+    expect(countRunningTasks(tasks)).toBe(1)
+    expect(countFinishedTasks(tasks)).toBe(1)
+    expect(getStoppableTasks(tasks).map((task) => task.jobId)).toEqual(['job-1'])
+  })
 })
 
 function buildTask(groupId: string, jobId: string, job: JobSnapshot | null, createdAt: string): GroupTaskItem {
@@ -72,6 +84,7 @@ function buildJob(jobId: string, status: JobSnapshot['status']): JobSnapshot {
   return {
     jobId,
     status,
+    phase: status === 'queued' ? 'queued' : status === 'running' ? 'downloading' : status,
     total: 10,
     completed: status === 'running' ? 5 : 10,
     successful: status === 'failed' ? 8 : 10,
