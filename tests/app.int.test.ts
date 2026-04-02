@@ -14,6 +14,7 @@ vi.mock('node:child_process', () => ({
 import { createApp } from '../server/create-app.js'
 import type { RuntimeConfig } from '../server/config.js'
 import { createLoginSyncService } from '../server/services/login-sync.js'
+import type { ImportedTopic } from '../shared/contracts.js'
 
 describe('createApp integration', () => {
   let tempDir: string
@@ -191,6 +192,55 @@ describe('createApp integration', () => {
     expect(siteJson.groupName).toBe('Synced Group')
     expect(siteJson.groupDescription).toBe('Synced description')
     expect(indexHtml).toContain('Synced Group')
+  })
+
+  it('returns a job id immediately before a slow group sync finishes loading topics', async () => {
+    let releaseTopics: ((topics: ImportedTopic[]) => void) | undefined
+
+    const groupSyncService = {
+      fetchAllTopics: vi.fn(
+        () =>
+          new Promise<ImportedTopic[]>((resolve) => {
+            releaseTopics = resolve
+          }),
+      ),
+    }
+
+    const app = createApp(buildConfig(tempDir), { groupSyncService })
+    const responsePromise = request(app).post('/api/groups/42/sync').send({ groupName: 'Slow Group' })
+
+    const response = await Promise.race([
+      responsePromise,
+      new Promise<never>((_resolve, reject) => setTimeout(() => reject(new Error('sync route timed out before returning job id')), 80)),
+    ])
+
+    expect(response.status).toBe(202)
+    expect(response.body.jobId).toEqual(expect.any(String))
+    expect(groupSyncService.fetchAllTopics).toHaveBeenCalledWith('42')
+    expect(releaseTopics).toBeDefined()
+
+    releaseTopics!([
+      {
+        topicId: 'deferred-topic',
+        prefetchedTopic: {
+          topic_id: 'deferred-topic',
+          title: 'Deferred topic',
+          create_time: '2026-03-31T10:00:00.000Z',
+          talk: {
+            text: 'Deferred body',
+            owner: { name: 'Deferred Author' },
+          },
+        },
+      },
+    ])
+
+    let status = await request(app).get(`/api/jobs/${response.body.jobId as string}`)
+    for (let attempt = 0; attempt < 60 && ['queued', 'running'].includes(status.body.status); attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      status = await request(app).get(`/api/jobs/${response.body.jobId as string}`)
+    }
+
+    expect(status.body.status).toBe('success')
   })
 
   it('rejects an invalid sync group id before starting a job', async () => {
@@ -628,7 +678,6 @@ describe('createApp integration', () => {
       .send({ groupName: 'Retry Group', groupDescription: 'Retry description' })
 
     expect(syncResponse.status).toBe(202)
-    expect(firstPageAttempts).toBe(2)
 
     let jobResponse = await request(app).get(`/api/jobs/${syncResponse.body.jobId as string}`)
     for (let attempt = 0; attempt < 60 && ['queued', 'running'].includes(jobResponse.body.status); attempt += 1) {
@@ -636,6 +685,7 @@ describe('createApp integration', () => {
       jobResponse = await request(app).get(`/api/jobs/${syncResponse.body.jobId as string}`)
     }
 
+    expect(firstPageAttempts).toBe(2)
     expect(jobResponse.body.status).toBe('success')
   })
 

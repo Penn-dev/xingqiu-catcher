@@ -26,6 +26,7 @@ type OutputTargets = {
   markdownOutputDir: string
   htmlOutputDir: string
 }
+type TopicLoader = () => Promise<ImportedTopic[]>
 type CreateJobRunnerOptions = {
   resolveOutputTargets?: () => Promise<OutputTargets>
 }
@@ -40,24 +41,18 @@ export function createJobRunner(
   type JobStartOptions = GroupSiteMetadataOverrides
 
   async function start(topics: ImportedTopic[], options: JobStartOptions = {}): Promise<string> {
-    const jobId = randomUUID()
-    const siteMetadata = resolveGroupSiteMetadata(config, options)
-    const targets = await resolveOutputTargets()
-    const outputDir = path.join(targets.htmlOutputDir, siteMetadata.groupId)
-    const snapshot: JobSnapshot = {
-      jobId,
-      status: 'queued',
-      total: topics.length,
-      completed: 0,
-      successful: 0,
-      failed: 0,
-      startedAt: new Date().toISOString(),
-      outputDir,
-      results: [],
+    const { jobId, siteMetadata, targets } = await createQueuedSnapshot(options)
+    const snapshot = jobs.get(jobId)
+    if (snapshot) {
+      snapshot.total = topics.length
     }
-
-    jobs.set(jobId, snapshot)
     void run(jobId, topics, siteMetadata, targets)
+    return jobId
+  }
+
+  async function startDeferred(loadTopics: TopicLoader, options: JobStartOptions = {}): Promise<string> {
+    const { jobId, siteMetadata, targets } = await createQueuedSnapshot(options)
+    void runDeferred(jobId, loadTopics, siteMetadata, targets)
     return jobId
   }
 
@@ -114,6 +109,28 @@ export function createJobRunner(
     } catch (error) {
       snapshot.status = 'failed'
       snapshot.error = error instanceof Error ? `Probe failed for topic ${topics[0]?.topicId ?? 'unknown'}: ${error.message}` : 'Unknown job failure.'
+      snapshot.endedAt = new Date().toISOString()
+    }
+  }
+
+  async function runDeferred(
+    jobId: string,
+    loadTopics: TopicLoader,
+    siteMetadata: ReturnType<typeof resolveGroupSiteMetadata>,
+    targets: OutputTargets,
+  ): Promise<void> {
+    const snapshot = jobs.get(jobId)
+    if (!snapshot) {
+      return
+    }
+
+    try {
+      const topics = await loadTopics()
+      snapshot.total = topics.length
+      await run(jobId, topics, siteMetadata, targets)
+    } catch (error) {
+      snapshot.status = 'failed'
+      snapshot.error = error instanceof Error ? error.message : 'Unknown job failure.'
       snapshot.endedAt = new Date().toISOString()
     }
   }
@@ -243,7 +260,29 @@ export function createJobRunner(
 
   return {
     start,
+    startDeferred,
     get,
+  }
+
+  async function createQueuedSnapshot(options: JobStartOptions) {
+    const jobId = randomUUID()
+    const siteMetadata = resolveGroupSiteMetadata(config, options)
+    const targets = await resolveOutputTargets()
+    const outputDir = path.join(targets.htmlOutputDir, siteMetadata.groupId)
+    const snapshot: JobSnapshot = {
+      jobId,
+      status: 'queued',
+      total: 0,
+      completed: 0,
+      successful: 0,
+      failed: 0,
+      startedAt: new Date().toISOString(),
+      outputDir,
+      results: [],
+    }
+
+    jobs.set(jobId, snapshot)
+    return { jobId, siteMetadata, targets }
   }
 
   async function resolveOutputTargets(): Promise<OutputTargets> {

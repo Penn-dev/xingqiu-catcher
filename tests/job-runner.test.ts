@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 
 import type { RuntimeConfig } from '../server/config.js'
 import { createJobRunner } from '../server/services/job-runner.js'
+import type { ImportedTopic } from '../shared/contracts.js'
 
 describe('job runner', () => {
   let tempDir: string
@@ -245,6 +246,74 @@ describe('job runner', () => {
     }
 
     throw new Error('job did not finish in time')
+  })
+
+  it('returns a job id before deferred topic loading finishes', async () => {
+    const config: RuntimeConfig = {
+      port: 8787,
+      outputDir: tempDir,
+      zsxq: {
+        accessToken: 'token',
+        sessionId: 'session',
+        groupId: '456',
+        groupName: 'Deferred Group',
+        apiBaseUrl: 'https://api.zsxq.com/v2',
+        requestDelayMs: 0,
+        concurrency: 1,
+      },
+    }
+
+    let releaseTopics: ((topics: ImportedTopic[]) => void) | undefined
+
+    const runner = createJobRunner(
+      config,
+      async () => {
+        throw new Error('should not fetch topic detail')
+      },
+      async () => '',
+    )
+
+    const jobId = await runner.startDeferred(
+      () =>
+        new Promise<ImportedTopic[]>((resolve) => {
+          releaseTopics = resolve
+        }),
+    )
+
+    const initialSnapshot = runner.get(jobId)
+    expect(initialSnapshot).toBeDefined()
+    expect(initialSnapshot?.status).toBe('queued')
+    expect(initialSnapshot?.total).toBe(0)
+    expect(initialSnapshot?.completed).toBe(0)
+    expect(releaseTopics).toBeDefined()
+
+    releaseTopics!([
+      {
+        topicId: 'topic-1',
+        prefetchedTopic: {
+          topic_id: 'topic-1',
+          title: 'Deferred topic',
+          create_time: '2026-03-31T10:00:00.000Z',
+          talk: {
+            text: 'Deferred body',
+            owner: { name: 'Deferred Author' },
+          },
+        },
+      },
+    ])
+
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+      const snapshot = runner.get(jobId)
+      if (snapshot && !['queued', 'running'].includes(snapshot.status)) {
+        expect(snapshot.status).toBe('success')
+        expect(snapshot.total).toBe(1)
+        return
+      }
+
+      await new Promise((resolve) => setTimeout(resolve, 10))
+    }
+
+    throw new Error('deferred job did not finish in time')
   })
 
   it('rejects unsafe group ids before writing output', async () => {

@@ -7,6 +7,7 @@ export type FetchTopicPage = (
   topics: ImportedTopic[]
   nextCursor?: string
 }>
+export type GroupSyncService = ReturnType<typeof createGroupSyncService>
 
 type GroupSyncRuntimeSettings = Pick<AppSettings, 'maxConcurrentGroups' | 'autoRetryCount'>
 
