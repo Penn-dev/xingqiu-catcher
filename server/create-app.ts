@@ -290,7 +290,7 @@ export function createApp(config: RuntimeConfig = readConfig(), options: CreateA
       return
     }
 
-    response.json(snapshot)
+    response.json(serializeJobSnapshot(snapshot))
   })
 
   app.post(AUTOMATION_CONSOLE_API.openOutput, asyncHandler(async (_request, response) => {
@@ -416,6 +416,13 @@ async function openFileTarget(targetPath: string, selectFile: boolean): Promise<
 
   const directory = selectFile ? path.dirname(resolvedPath) : resolvedPath
   await openDirectory(directory)
+}
+
+function serializeJobSnapshot(snapshot: NonNullable<ReturnType<ReturnType<typeof createJobRunner>['get']>>) {
+  return {
+    ...snapshot,
+    results: snapshot.results.slice(-20),
+  }
 }
 
 function buildGroupTopicPageFetcher(config: RuntimeConfig, zsxqClient: ReturnType<typeof createZsxqClient>) {

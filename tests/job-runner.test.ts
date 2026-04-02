@@ -316,6 +316,63 @@ describe('job runner', () => {
     throw new Error('deferred job did not finish in time')
   })
 
+  it('keeps only a recent window of job results while preserving full progress counts', async () => {
+    const config: RuntimeConfig = {
+      port: 8787,
+      outputDir: tempDir,
+      zsxq: {
+        accessToken: 'token',
+        sessionId: 'session',
+        groupId: '456',
+        groupName: 'Windowed Group',
+        apiBaseUrl: 'https://api.zsxq.com/v2',
+        requestDelayMs: 0,
+        concurrency: 1,
+      },
+    }
+
+    const runner = createJobRunner(
+      config,
+      async () => {
+        throw new Error('should not fetch topic detail')
+      },
+      async () => '',
+    )
+
+    const topics: ImportedTopic[] = Array.from({ length: 80 }, (_, index) => ({
+      topicId: `topic-${index + 1}`,
+      prefetchedTopic: {
+        topic_id: `topic-${index + 1}`,
+        title: `Windowed topic ${index + 1}`,
+        create_time: '2026-03-31T10:00:00.000Z',
+        talk: {
+          text: `Windowed body ${index + 1}`,
+          owner: { name: 'Windowed Author' },
+        },
+      },
+    }))
+
+    const jobId = await runner.start(topics)
+
+    for (let attempt = 0; attempt < 200; attempt += 1) {
+      const snapshot = runner.get(jobId)
+      if (snapshot && !['queued', 'running'].includes(snapshot.status)) {
+        expect(snapshot.status).toBe('success')
+        expect(snapshot.total).toBe(80)
+        expect(snapshot.completed).toBe(80)
+        expect(snapshot.successful).toBe(80)
+        expect(snapshot.results).toHaveLength(50)
+        expect(snapshot.results[0]?.topicId).toBe('topic-31')
+        expect(snapshot.results.at(-1)?.topicId).toBe('topic-80')
+        return
+      }
+
+      await new Promise((resolve) => setTimeout(resolve, 10))
+    }
+
+    throw new Error('windowed job did not finish in time')
+  })
+
   it('rejects unsafe group ids before writing output', async () => {
     const config: RuntimeConfig = {
       port: 8787,

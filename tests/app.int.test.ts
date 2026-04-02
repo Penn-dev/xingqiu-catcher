@@ -243,6 +243,67 @@ describe('createApp integration', () => {
     expect(status.body.status).toBe('success')
   })
 
+  it('returns a compact job snapshot payload for polling', async () => {
+    global.fetch = vi.fn<typeof fetch>(async (input) => {
+      const url = String(input)
+
+      if (url.includes('/groups/42/topics')) {
+        if (url.includes('end_time=')) {
+          return new Response(
+            JSON.stringify({
+              resp_data: {
+                topics: [],
+              },
+            }),
+            {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' },
+            },
+          )
+        }
+
+        return new Response(
+          JSON.stringify({
+            resp_data: {
+              topics: Array.from({ length: 30 }, (_, index) => ({
+                topic_id: `topic-${index + 1}`,
+                title: `Compact topic ${index + 1}`,
+                create_time: '2026-03-30T10:00:00.000Z',
+                talk: {
+                  text: `Compact body ${index + 1}`,
+                  owner: { name: 'Compact Author' },
+                },
+              })),
+            },
+          }),
+          {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          },
+        )
+      }
+
+      throw new Error(`unexpected fetch url: ${url}`)
+    })
+
+    const app = createApp(buildConfig(tempDir))
+    const syncResponse = await request(app).post('/api/groups/42/sync').send({ groupName: 'Compact Group' })
+    expect(syncResponse.status).toBe(202)
+
+    let status = await request(app).get(`/api/jobs/${syncResponse.body.jobId as string}`)
+    for (let attempt = 0; attempt < 100 && ['queued', 'running'].includes(status.body.status); attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      status = await request(app).get(`/api/jobs/${syncResponse.body.jobId as string}`)
+    }
+
+    expect(status.body.status).toBe('success')
+    expect(status.body.total).toBe(30)
+    expect(status.body.completed).toBe(30)
+    expect(status.body.results).toHaveLength(20)
+    expect(status.body.results[0].topicId).toBe('topic-11')
+    expect(status.body.results[19].topicId).toBe('topic-30')
+  })
+
   it('rejects an invalid sync group id before starting a job', async () => {
     const config: RuntimeConfig = {
       port: 8787,

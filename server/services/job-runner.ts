@@ -31,6 +31,8 @@ type CreateJobRunnerOptions = {
   resolveOutputTargets?: () => Promise<OutputTargets>
 }
 
+const MAX_RECENT_JOB_RESULTS = 50
+
 export function createJobRunner(
   config: RuntimeConfig,
   fetchTopicDetail: TopicFetcher = createZsxqClient(config).fetchTopicDetail,
@@ -88,7 +90,7 @@ export function createJobRunner(
       const orderedResults = topics.map((topic) =>
         limit(async () => {
           const result = await processTopic(topic, siteMetadata, targets)
-          snapshot.results = [...snapshot.results, result]
+          appendRecentResult(snapshot, result)
           snapshot.completed += 1
           if (result.status === 'success') {
             snapshot.successful += 1
@@ -100,7 +102,6 @@ export function createJobRunner(
       )
 
       const resolved = await Promise.all(orderedResults)
-      snapshot.results = resolved
 
       await writeIndexes(resolved, siteMetadata, targets)
 
@@ -292,6 +293,13 @@ export function createJobRunner(
         htmlOutputDir: config.appSettings?.htmlOutputDir ?? config.outputDir,
       }
     )
+  }
+}
+
+function appendRecentResult(snapshot: JobSnapshot, result: DownloadResult) {
+  snapshot.results.push(result)
+  if (snapshot.results.length > MAX_RECENT_JOB_RESULTS) {
+    snapshot.results.splice(0, snapshot.results.length - MAX_RECENT_JOB_RESULTS)
   }
 }
 
