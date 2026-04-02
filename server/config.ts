@@ -83,7 +83,7 @@ export function getMissingEnv(config: RuntimeConfig): string[] {
 export function assertAuthReady(config: RuntimeConfig): void {
   const missing = getMissingEnv(config)
   if (missing.length > 0) {
-    throw new Error(`Missing environment variables: ${missing.join(', ')}`)
+    throw new Error(`缺少必要配置：${missing.join('、')}`)
   }
 }
 

@@ -55,7 +55,7 @@ export function createLoginSyncService(options: LoginSyncServiceOptions) {
   async function launchSession(sessionId: string): Promise<void> {
     const session = sessions.get(sessionId)
     if (!session) {
-      throw new Error('Auth session not found.')
+      throw new Error('未找到登录会话。')
     }
 
     session.status = 'running'
@@ -77,7 +77,7 @@ export function createLoginSyncService(options: LoginSyncServiceOptions) {
       session.updatedAt = persisted.updatedAt
     } catch (error) {
       session.status = 'failed'
-      session.error = error instanceof Error ? error.message : 'Login sync failed.'
+      session.error = error instanceof Error ? error.message : '登录同步失败。'
       session.updatedAt = new Date().toISOString()
     }
   }

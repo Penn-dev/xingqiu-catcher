@@ -219,7 +219,7 @@ export function createApp(config: RuntimeConfig = readConfig(), options: CreateA
   app.post(AUTOMATION_CONSOLE_API.groupSyncPattern, async (request, response, next) => {
     try {
       const paramsSchema = z.object({
-        groupId: z.string().regex(/^\d+$/, 'groupId must contain digits only'),
+        groupId: z.string().regex(/^\d+$/, '星球 ID 只能包含数字。'),
       })
       const bodySchema = z.object({
         groupName: z.string().optional(),
@@ -244,7 +244,7 @@ export function createApp(config: RuntimeConfig = readConfig(), options: CreateA
   app.post(AUTOMATION_CONSOLE_API.groupPageModePattern, async (request, response, next) => {
     try {
       const paramsSchema = z.object({
-        groupId: z.string().regex(/^\d+$/, 'groupId must contain digits only'),
+        groupId: z.string().regex(/^\d+$/, '星球 ID 只能包含数字。'),
       })
 
       const params = paramsSchema.parse(request.params)

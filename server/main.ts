@@ -28,7 +28,7 @@ app.get(/^(?!\/api\/).*/, async (request, response, next) => {
     const html = await fs.readFile(indexPath, 'utf8')
     response.type('html').send(html)
   } catch {
-    response.status(503).send('Client bundle not found. Run "npm run build" or use "npm run dev".')
+    response.status(503).send('未找到前端构建产物，请先执行“npm run build”或“npm run dev”。')
   }
 })
 

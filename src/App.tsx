@@ -3,6 +3,7 @@ import './App.css'
 
 import type { AppSettings, AuthSessionResponse, AuthStatusResponse, GroupStatusCard, GroupStatusResponse, JobSnapshot } from '../shared/contracts'
 import { ApiError, fetchAppSettings, fetchAuthSession, fetchAuthStatus, fetchGroupCards, fetchJob, openFileTarget, openGroupPageMode, openOutputDirectory, saveAppSettings, startAuthSession, syncGroup } from './api'
+import { formatAuthSource } from './app-ui'
 import { countGroupsByState, getBatchSyncTargets } from './group-board'
 import { countFinishedTasks, countRunningTasks, getLatestTask, getPollableJobIds, mergeGroupTaskSnapshot, upsertGroupTask, type GroupTaskItem } from './task-board'
 
@@ -379,7 +380,9 @@ function App() {
             <InfoChip label="星球数量" value={`${groupCards.length}`} tone="neutral" />
           </div>
 
-          <p className="hero-banner__subtle">{authStatus?.source ? `同步来源：${authStatus.source}` : '先完成登录同步，再刷新星球列表。'}</p>
+          <p className="hero-banner__subtle">
+            {authStatus?.source ? `同步来源：${formatAuthSource(authStatus.source)}` : '先完成登录同步，再刷新星球列表。'}
+          </p>
         </div>
 
         <div className="hero-banner__actions">
