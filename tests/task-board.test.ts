@@ -4,6 +4,7 @@ import type { JobSnapshot } from '../shared/contracts.js'
 import {
   countFinishedTasks,
   countRunningTasks,
+  countRunningTaskPhases,
   getPrimaryTask,
   getSecondaryTasks,
   getLatestTask,
@@ -111,6 +112,32 @@ describe('task board helpers', () => {
     expect(primary?.jobId).toBe('job-2')
     expect(secondary.map((task) => task.jobId)).toEqual(['job-3', 'job-1'])
   })
+
+  it('prefers an active non-waiting task for the primary display card', () => {
+    const tasks: GroupTaskItem[] = [
+      buildTask('group-waiting', 'job-waiting', buildJob('job-waiting', 'running', 'waiting-slot'), '2026-03-31T12:00:00.000Z'),
+      buildTask('group-active', 'job-active', buildJob('job-active', 'running', 'fetching-topics'), '2026-03-31T11:00:00.000Z'),
+      buildTask('group-done', 'job-done', buildJob('job-done', 'success'), '2026-03-31T13:00:00.000Z'),
+    ]
+
+    const primary = getPrimaryTask(tasks)
+
+    expect(primary?.jobId).toBe('job-active')
+  })
+
+  it('counts active tasks by phase for the task status summary', () => {
+    const tasks: GroupTaskItem[] = [
+      buildTask('group-a', 'job-a', buildJob('job-a', 'running', 'waiting-slot'), '2026-03-31T10:00:00.000Z'),
+      buildTask('group-b', 'job-b', buildJob('job-b', 'running', 'fetching-topics'), '2026-03-31T11:00:00.000Z'),
+      buildTask('group-c', 'job-c', buildJob('job-c', 'running', 'fetching-topics'), '2026-03-31T12:00:00.000Z'),
+      buildTask('group-d', 'job-d', buildJob('job-d', 'success'), '2026-03-31T13:00:00.000Z'),
+    ]
+
+    expect(countRunningTaskPhases(tasks)).toEqual({
+      'waiting-slot': 1,
+      'fetching-topics': 2,
+    })
+  })
 })
 
 function buildTask(groupId: string, jobId: string, job: JobSnapshot | null, createdAt: string): GroupTaskItem {
@@ -123,11 +150,11 @@ function buildTask(groupId: string, jobId: string, job: JobSnapshot | null, crea
   }
 }
 
-function buildJob(jobId: string, status: JobSnapshot['status']): JobSnapshot {
+function buildJob(jobId: string, status: JobSnapshot['status'], phase?: JobSnapshot['phase']): JobSnapshot {
   return {
     jobId,
     status,
-    phase: status === 'queued' ? 'queued' : status === 'running' ? 'downloading' : status,
+    phase: phase ?? (status === 'queued' ? 'queued' : status === 'running' ? 'downloading' : status),
     total: 10,
     completed: status === 'running' ? 5 : 10,
     successful: status === 'failed' ? 8 : 10,

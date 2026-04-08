@@ -87,6 +87,7 @@ export function createGroupSyncService(fetchTopicPage: FetchTopicPage, options: 
 
       const pageResult = await fetchTopicPage(groupId, cursor)
       const shouldStopAfterPage = shouldStopIncrementalPaging(pageResult.topics, normalizedSince)
+      let newlyDiscoveredCount = 0
 
       for (const topic of pageResult.topics) {
         if (seenTopicIds.has(topic.topicId)) {
@@ -99,6 +100,7 @@ export function createGroupSyncService(fetchTopicPage: FetchTopicPage, options: 
 
         seenTopicIds.add(topic.topicId)
         topics.push(topic)
+        newlyDiscoveredCount += 1
       }
 
       context.onDiscoveryProgress?.({
@@ -107,6 +109,10 @@ export function createGroupSyncService(fetchTopicPage: FetchTopicPage, options: 
       })
 
       if (shouldStopAfterPage) {
+        return topics
+      }
+
+      if (pageResult.topics.length > 0 && newlyDiscoveredCount === 0) {
         return topics
       }
 

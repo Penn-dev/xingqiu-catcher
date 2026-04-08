@@ -249,6 +249,91 @@ describe('job runner', () => {
     throw new Error('job did not finish in time')
   })
 
+  it('downloads topic file attachments and links them from markdown and html outputs', async () => {
+    const markdownRoot = path.join(tempDir, 'markdown-root')
+    const htmlRoot = path.join(tempDir, 'html-root')
+    const config: RuntimeConfig = {
+      port: 8787,
+      outputDir: tempDir,
+      zsxq: {
+        accessToken: 'token',
+        sessionId: 'session',
+        groupId: '456',
+        groupName: 'Attachment Group',
+        apiBaseUrl: 'https://api.zsxq.com/v2',
+        requestDelayMs: 0,
+        concurrency: 1,
+      },
+    }
+
+    const runner = createJobRunner(
+      config,
+      async () => {
+        throw new Error('should not fetch topic detail')
+      },
+      async () => '',
+      {
+        resolveOutputTargets: async () => ({
+          markdownOutputDir: markdownRoot,
+          htmlOutputDir: htmlRoot,
+        }),
+        fetchFileDownloadUrl: async (fileId) => {
+          expect(fileId).toBe('file-1')
+          return 'https://files.zsxq.com/demo.pdf?token=redacted'
+        },
+        fetchBinary: async (downloadUrl) => {
+          expect(downloadUrl).toBe('https://files.zsxq.com/demo.pdf?token=redacted')
+          return new Uint8Array([1, 2, 3])
+        },
+      },
+    )
+
+    const jobId = await runner.start([
+      {
+        topicId: 'topic-attachment',
+        prefetchedTopic: {
+          topic_id: 'topic-attachment',
+          title: 'Attachment topic',
+          create_time: '2026-03-31T10:00:00.000Z',
+          talk: {
+            text: 'Attachment body',
+            owner: { name: 'Attachment Author' },
+            files: [
+              {
+                file_id: 'file-1',
+                name: 'Guide.pdf',
+              },
+            ],
+          },
+        },
+      },
+    ])
+
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+      const snapshot = runner.get(jobId)
+      if (snapshot && !['queued', 'running'].includes(snapshot.status)) {
+        expect(snapshot.status).toBe('success')
+
+        const markdownFile = path.join(markdownRoot, '456', '20260331_Attachment topic.md')
+        const htmlFile = path.join(htmlRoot, '456', 'posts', '20260331_topic-attachment.html')
+        const markdownAttachment = path.join(markdownRoot, '456', 'attachments', 'topic-attachment', 'Guide.pdf')
+        const htmlAttachment = path.join(htmlRoot, '456', 'attachments', 'topic-attachment', 'Guide.pdf')
+        const markdown = await fs.readFile(markdownFile, 'utf8')
+        const html = await fs.readFile(htmlFile, 'utf8')
+
+        await expect(fs.readFile(markdownAttachment)).resolves.toEqual(Buffer.from([1, 2, 3]))
+        await expect(fs.readFile(htmlAttachment)).resolves.toEqual(Buffer.from([1, 2, 3]))
+        expect(markdown).toContain('[Guide.pdf](./attachments/topic-attachment/Guide.pdf)')
+        expect(html).toContain('href="../attachments/topic-attachment/Guide.pdf"')
+        return
+      }
+
+      await new Promise((resolve) => setTimeout(resolve, 10))
+    }
+
+    throw new Error('job did not finish in time')
+  })
+
   it('returns a job id before deferred topic loading finishes', async () => {
     const config: RuntimeConfig = {
       port: 8787,

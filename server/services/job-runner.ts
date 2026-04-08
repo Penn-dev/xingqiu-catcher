@@ -11,6 +11,8 @@ import type {
   JobPhase,
   JobSnapshot,
   LocalizedArticleReference,
+  TopicContentPayload,
+  TopicFilePayload,
 } from '../../shared/contracts.js'
 import { assertAuthReady } from '../config.js'
 import {
@@ -28,6 +30,8 @@ import { createZsxqClient } from './zsxq-client.js'
 
 type TopicFetcher = ReturnType<typeof createZsxqClient>['fetchTopicDetail']
 type ArticleFetcher = ReturnType<typeof createZsxqClient>['fetchInlineArticleMarkdown']
+type FileDownloadUrlFetcher = ReturnType<typeof createZsxqClient>['fetchFileDownloadUrl']
+type BinaryFetcher = (url: string) => Promise<Uint8Array>
 type OutputTargets = {
   markdownOutputDir: string
   htmlOutputDir: string
@@ -42,6 +46,8 @@ type TopicLoaderControls = {
 type TopicLoader = (controls: TopicLoaderControls) => Promise<ImportedTopic[]>
 type CreateJobRunnerOptions = {
   resolveOutputTargets?: () => Promise<OutputTargets>
+  fetchFileDownloadUrl?: FileDownloadUrlFetcher
+  fetchBinary?: BinaryFetcher
 }
 
 const MAX_RECENT_JOB_RESULTS = 50
@@ -59,6 +65,8 @@ export function createJobRunner(
   fetchInlineArticleMarkdown: ArticleFetcher = createZsxqClient(config).fetchInlineArticleMarkdown,
   options: CreateJobRunnerOptions = {},
 ) {
+  const fetchFileDownloadUrl = options.fetchFileDownloadUrl ?? createZsxqClient(config).fetchFileDownloadUrl
+  const fetchBinary = options.fetchBinary ?? fetchBinaryFromUrl
   const jobs = new Map<string, JobSnapshot>()
   const cancelledJobs = new Set<string>()
   type JobStartOptions = GroupSiteMetadataOverrides
@@ -210,6 +218,9 @@ export function createJobRunner(
       }
       throwIfCancelled(jobId)
 
+      await localizeTopicFiles(topicRecord, resolveTopicId(topicRecord, topic.topicId), siteMetadata.groupId, targets)
+      throwIfCancelled(jobId)
+
       let document = buildMarkdownDocument(topicRecord, topic, siteMetadata.groupId)
       const referencedArticles = await fetchReferencedArticles(document.bodyMarkdown, document.topicId, siteMetadata.groupId)
       if (referencedArticles.length > 0) {
@@ -218,7 +229,14 @@ export function createJobRunner(
       throwIfCancelled(jobId)
 
       const absolutePath = path.join(targets.markdownOutputDir, document.relativePath)
-      const htmlDocument = buildPostHtmlDocument({ ...document, excerpt: '' }, siteMetadata)
+      const htmlDocument = buildPostHtmlDocument(
+        {
+          ...document,
+          excerpt: '',
+          htmlBodyMarkdown: document.htmlBodyMarkdown.replaceAll('](./attachments/', '](../attachments/'),
+        },
+        siteMetadata,
+      )
       const absoluteHtmlPath = path.join(targets.htmlOutputDir, htmlDocument.relativePath)
       const linkedArticleDocuments = referencedArticles.map((reference) =>
         buildLocalizedArticleHtmlDocument(
@@ -301,6 +319,54 @@ export function createJobRunner(
     }
 
     return localized
+  }
+
+  async function localizeTopicFiles(
+    topicRecord: ZsxqTopic,
+    topicId: string,
+    groupId: string,
+    targets: OutputTargets,
+  ): Promise<void> {
+    const files = getTopicFiles(topicRecord)
+    if (files.length === 0) {
+      return
+    }
+
+    const seen = new Set<string>()
+    for (const file of files) {
+      const fileId = file.file_id
+      const name = typeof file.name === 'string' && file.name.trim() ? file.name.trim() : String(fileId ?? 'attachment')
+      const fileName = sanitizeFileSegment(name)
+      const key = `${fileId ?? fileName}:${fileName}`
+      if (seen.has(key)) {
+        continue
+      }
+      seen.add(key)
+
+      const remoteUrl = file.download_url ?? file.url ?? (fileId ? await fetchFileDownloadUrl(fileId) : undefined)
+      if (!remoteUrl) {
+        continue
+      }
+
+      const content = await fetchBinary(remoteUrl)
+      const relativeHref = `./attachments/${topicId}/${fileName}`
+      const relativeFilePath = path.join(groupId, 'attachments', topicId, fileName)
+      const absoluteTargets = Array.from(
+        new Set([
+          path.join(targets.markdownOutputDir, relativeFilePath),
+          path.join(targets.htmlOutputDir, relativeFilePath),
+        ]),
+      )
+
+      await Promise.all(
+        absoluteTargets.map(async (absoluteTarget) => {
+          await fs.mkdir(path.dirname(absoluteTarget), { recursive: true })
+          await fs.writeFile(absoluteTarget, content)
+        }),
+      )
+
+      file.url = relativeHref
+    }
   }
 
   async function writeIndexes(
@@ -429,6 +495,40 @@ function appendRecentResult(snapshot: JobSnapshot, result: DownloadResult) {
   if (snapshot.results.length > MAX_RECENT_JOB_RESULTS) {
     snapshot.results.splice(0, snapshot.results.length - MAX_RECENT_JOB_RESULTS)
   }
+}
+
+async function fetchBinaryFromUrl(url: string): Promise<Uint8Array> {
+  const response = await fetch(url)
+  if (!response.ok) {
+    throw new Error(`附件下载失败：HTTP ${response.status}`)
+  }
+
+  return new Uint8Array(await response.arrayBuffer())
+}
+
+function getTopicFiles(topic: ZsxqTopic): TopicFilePayload[] {
+  const containers: Array<TopicContentPayload | undefined> = [
+    topic.talk,
+    topic.task,
+    topic.question,
+    topic.answer,
+    topic.solution,
+  ]
+
+  return containers.flatMap((container) => container?.files ?? [])
+}
+
+function resolveTopicId(topic: ZsxqTopic, fallbackTopicId: string): string {
+  return topic.topic_uid ?? topic.topic_id ?? fallbackTopicId
+}
+
+function sanitizeFileSegment(value: string): string {
+  const cleaned = value
+    .replace(/[<>:"/\\|?*\u0000-\u001f]/g, '_')
+    .replace(/\s+/g, ' ')
+    .trim()
+
+  return cleaned || 'attachment'
 }
 
 function extractArticleId(url: string): string {

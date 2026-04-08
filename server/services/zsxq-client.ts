@@ -222,10 +222,67 @@ export function createZsxqClient(config: RuntimeConfig, fetchImpl: FetchLike = f
     throw lastError ?? new ZsxqClientError('Failed to load article body from ZSXQ.')
   }
 
+  async function fetchFileDownloadUrl(fileId: string | number): Promise<string> {
+    const attempts = buildAuthVariants(config)
+    let lastError: ZsxqClientError | undefined
+
+    for (const attempt of attempts) {
+      try {
+        const response = await fetchImpl(`${config.zsxq.apiBaseUrl}/files/${encodeURIComponent(String(fileId))}/download_url`, {
+          headers: buildHeaders(config, attempt),
+        })
+
+        if (response.status === 429) {
+          await wait(config.zsxq.requestDelayMs * 2)
+          lastError = new ZsxqClientError('Rate limited while loading file download url.', 429)
+          continue
+        }
+
+        if (response.status === 401 || response.status === 403) {
+          lastError = new ZsxqClientError('Authentication failed while loading file download url.', response.status)
+          continue
+        }
+
+        if (!response.ok) {
+          const body = await safeJson(response)
+          throw new ZsxqClientError(`ZSXQ file request returned ${response.status}.`, response.status, body)
+        }
+
+        const payload = await safeJson(response)
+        const downloadUrl = extractDownloadUrl(payload)
+        if (!downloadUrl) {
+          throw new ZsxqClientError(
+            `ZSXQ file response did not contain resp_data.download_url. Payload preview: ${previewPayload(payload)}`,
+            response.status,
+            payload,
+          )
+        }
+
+        return downloadUrl
+      } catch (error) {
+        if (error instanceof ZsxqClientError) {
+          lastError = error
+          continue
+        }
+
+        lastError = new ZsxqClientError(
+          error instanceof Error ? error.message : 'Unexpected error while loading file download url.',
+        )
+      } finally {
+        if (config.zsxq.requestDelayMs > 0) {
+          await wait(config.zsxq.requestDelayMs)
+        }
+      }
+    }
+
+    throw lastError ?? new ZsxqClientError('Failed to load file download url from ZSXQ.')
+  }
+
   return {
     fetchTopicDetail,
     fetchTopicsFromListUrl,
     fetchInlineArticleMarkdown,
+    fetchFileDownloadUrl,
   }
 }
 
@@ -297,6 +354,20 @@ function extractTopics(payload: unknown): unknown[] | undefined {
 
   const topics = (respData as Record<string, unknown>).topics
   return Array.isArray(topics) ? topics : undefined
+}
+
+function extractDownloadUrl(payload: unknown): string | undefined {
+  if (!payload || typeof payload !== 'object') {
+    return undefined
+  }
+
+  const respData = (payload as Record<string, unknown>).resp_data
+  if (!respData || typeof respData !== 'object') {
+    return undefined
+  }
+
+  const downloadUrl = (respData as Record<string, unknown>).download_url
+  return typeof downloadUrl === 'string' && downloadUrl.trim() ? downloadUrl : undefined
 }
 
 async function safeJson(response: Response): Promise<unknown> {

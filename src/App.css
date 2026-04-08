@@ -658,7 +658,7 @@
 }
 
 .task-list__body {
-  --task-row-height: 5.7rem;
+  --task-row-height: 6.2rem;
   --task-row-gap: 0.55rem;
   height: calc(var(--task-row-height) * 3 + var(--task-row-gap) * 2);
   overflow: hidden;

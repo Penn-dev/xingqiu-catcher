@@ -30,6 +30,7 @@ import { buildBatchConfirmMessage, formatJobPhase, resolveSyncMode } from './syn
 import {
   countFinishedTasks,
   countRunningTasks,
+  countRunningTaskPhases,
   getPollableJobIds,
   getPrimaryTask,
   getSecondaryTasks,
@@ -258,7 +259,16 @@ function App() {
   const groupCardMap = useMemo(() => new Map(groupCards.map((card) => [card.groupId, card])), [groupCards])
   const latestSnapshot = primaryTask?.job ?? null
   const recentSyncText = useMemo(() => formatRecentSyncTime(authStatus, groupCardsUpdatedAt, latestSnapshot), [authStatus, groupCardsUpdatedAt, latestSnapshot])
-  const taskStatusText = runningTaskCount > 0 ? `${formatJobPhase(latestSnapshot?.phase ?? 'queued')}（${runningTaskCount} 个）` : latestSnapshot ? formatJobStatus(latestSnapshot.status) : '等待任务进度'
+  const runningPhaseCounts = useMemo(() => countRunningTaskPhases(groupTasks), [groupTasks])
+  const taskStatusText =
+    runningTaskCount > 0
+      ? Object.entries(runningPhaseCounts)
+          .filter(([, count]) => (count ?? 0) > 0)
+          .map(([phase, count]) => `${formatJobPhase(phase as JobSnapshot['phase'])}：${count}`)
+          .join(' / ')
+      : latestSnapshot
+        ? formatJobStatus(latestSnapshot.status)
+        : '等待任务进度'
   const taskStatusTone = runningTaskCount > 0 ? 'neutral' : latestSnapshot ? getJobTone(latestSnapshot.status) : 'neutral'
 
   useEffect(() => {
@@ -847,8 +857,7 @@ function App() {
                               </div>
                               <div className="task-row__meta">
                                 <span>任务编号：{task.jobId}</span>
-                                <span>状态：{job ? formatJobStatus(job.status) : '等待开始'}</span>
-                                <span>阶段：{job ? formatJobPhase(job.phase) : '等待开始'}</span>
+                                <span>状态：{job ? formatJobStatusWithPhase(job) : '等待开始'}</span>
                                 <span>进度：{job ? formatJobProgress(job) : '0/0'}</span>
                               </div>
                             </div>
@@ -974,6 +983,15 @@ function formatJobStatus(status: JobSnapshot['status']): string {
     default:
       return '处理中'
   }
+}
+
+function formatJobStatusWithPhase(job: JobSnapshot): string {
+  const status = formatJobStatus(job.status)
+  if (!['queued', 'running'].includes(job.status)) {
+    return status
+  }
+
+  return `${status}（${formatJobPhase(job.phase)}）`
 }
 
 function getJobTone(status: JobSnapshot['status']): 'good' | 'warn' | 'danger' | 'neutral' {

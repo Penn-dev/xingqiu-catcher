@@ -6,6 +6,7 @@ import type {
   LocalizedArticleReference,
   TopicArticlePayload,
   TopicContentPayload,
+  TopicFilePayload,
   TopicImagePayload,
 } from '../../shared/contracts.js'
 
@@ -23,6 +24,7 @@ export type ZsxqTopic = {
     text?: string
     owner?: TopicOwner
     images?: TopicImagePayload[]
+    files?: TopicFilePayload[]
     task_id?: string | number
     task_uid?: string | number
     article?: TopicArticlePayload
@@ -230,9 +232,10 @@ function deriveBody(topic: ZsxqTopic, title: string, groupId?: string): string {
   )
   const articleLink = buildArticleLink(topic.talk?.article)
   const imageMarkdown = buildImageMarkdown(content?.images)
+  const fileMarkdown = buildFileMarkdown(content?.files)
   const relatedLinks = buildRelatedLinks(content, groupId)
 
-  return cleanupBodyMarkdown([textBody, articleLink, imageMarkdown, relatedLinks].filter(Boolean).join('\n\n'))
+  return cleanupBodyMarkdown([textBody, articleLink, imageMarkdown, fileMarkdown, relatedLinks].filter(Boolean).join('\n\n'))
 }
 
 function formatPublishDate(publishTime: string): string {
@@ -357,6 +360,25 @@ function buildImageMarkdown(images?: TopicImagePayload[]): string {
     })
     .filter(Boolean)
     .join('\n\n')
+}
+
+function buildFileMarkdown(files?: TopicFilePayload[]): string {
+  if (!files?.length) {
+    return ''
+  }
+
+  const links = files
+    .map((file) => {
+      const name = stringifyValue(file.name ?? file.file_id ?? 'attachment').trim()
+      const url = stringifyValue(file.url ?? file.download_url).trim()
+      if (!name) {
+        return ''
+      }
+      return url ? `- [${name}](${url})` : `- ${name}`
+    })
+    .filter(Boolean)
+
+  return links.length > 0 ? ['## 附件', '', ...links].join('\n') : ''
 }
 
 function buildRelatedLinks(content?: TopicContentPayload, groupId?: string): string {

@@ -178,6 +178,33 @@ describe('markdown writer', () => {
     expect(document.bodyMarkdown).toContain('[查看原文](https://articles.zsxq.com/id_ai8zww0zjz8t.html)')
   })
 
+  it('renders topic file attachments as document links', () => {
+    const document = buildMarkdownDocument(
+      {
+        topic_id: '1525185415122552',
+        type: 'talk',
+        title: 'Attachment topic',
+        create_time: '2025-01-14T17:44:50.805+0800',
+        talk: {
+          owner: { name: 'Author' },
+          text: 'Body with attachment',
+          files: [
+            {
+              file_id: '218814882114411',
+              name: 'Guide.pdf',
+              url: './attachments/1525185415122552/Guide.pdf',
+            },
+          ],
+        },
+      },
+      { topicId: '1525185415122552' },
+      '48884222841448',
+    )
+
+    expect(document.bodyMarkdown).toContain('## 附件')
+    expect(document.bodyMarkdown).toContain('[Guide.pdf](./attachments/1525185415122552/Guide.pdf)')
+  })
+
   it('normalizes escaped line breaks, removes duplicate paragraphs, and drops lone dash blocks', () => {
     const document = buildMarkdownDocument(
       {

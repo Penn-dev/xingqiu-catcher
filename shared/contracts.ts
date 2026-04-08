@@ -25,10 +25,23 @@ export type TopicArticlePayload = {
   markdown?: string
 }
 
+export type TopicFilePayload = {
+  file_id?: string | number
+  name?: string
+  hash?: string
+  size?: number
+  duration?: number
+  download_count?: number
+  create_time?: string
+  url?: string
+  download_url?: string
+}
+
 export type TopicContentPayload = {
   text?: string
   owner?: TopicOwnerPayload
   images?: TopicImagePayload[]
+  files?: TopicFilePayload[]
   task_id?: string | number
   task_uid?: string | number
   article?: TopicArticlePayload

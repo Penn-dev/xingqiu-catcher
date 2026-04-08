@@ -36,6 +36,18 @@ export function countRunningTasks(tasks: GroupTaskItem[]): number {
   return tasks.filter((task) => !task.job || ACTIVE_JOB_STATUSES.includes(task.job.status)).length
 }
 
+export function countRunningTaskPhases(tasks: GroupTaskItem[]): Partial<Record<JobSnapshot['phase'], number>> {
+  return tasks.reduce<Partial<Record<JobSnapshot['phase'], number>>>((summary, task) => {
+    if (task.job && !ACTIVE_JOB_STATUSES.includes(task.job.status)) {
+      return summary
+    }
+
+    const phase = task.job?.phase ?? 'queued'
+    summary[phase] = (summary[phase] ?? 0) + 1
+    return summary
+  }, {})
+}
+
 export function countFinishedTasks(tasks: GroupTaskItem[]): number {
   return tasks.filter((task) => task.job?.status === 'success').length
 }
@@ -67,7 +79,9 @@ export function paginateTasks(tasks: GroupTaskItem[], page: number, pageSize: nu
 }
 
 export function getPrimaryTask(tasks: GroupTaskItem[]): GroupTaskItem | null {
-  return sortTasks(tasks).find((task) => !task.job || ACTIVE_JOB_STATUSES.includes(task.job.status)) ?? null
+  const activeTasks = sortTasks(tasks).filter((task) => !task.job || ACTIVE_JOB_STATUSES.includes(task.job.status))
+  const nonWaitingTask = activeTasks.find((task) => task.job?.phase !== 'waiting-slot')
+  return nonWaitingTask ?? activeTasks[0] ?? null
 }
 
 export function getSecondaryTasks(tasks: GroupTaskItem[], primaryJobId?: string): GroupTaskItem[] {

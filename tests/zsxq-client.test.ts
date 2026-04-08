@@ -187,4 +187,33 @@ describe('createZsxqClient', () => {
     expect(topics).toHaveLength(1)
     expect(topics[0]?.topicId).toBe('82811424118528812')
   })
+
+  it('fetches a signed download url for topic file attachments', async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          resp_data: {
+            download_url: 'https://files.zsxq.com/demo.pdf?token=redacted',
+          },
+        }),
+        {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        },
+      ),
+    )
+
+    const client = createZsxqClient(config, fetchMock)
+    const downloadUrl = await client.fetchFileDownloadUrl('218814882114411')
+
+    expect(downloadUrl).toBe('https://files.zsxq.com/demo.pdf?token=redacted')
+    expect(fetchMock).toHaveBeenCalledWith(
+      'https://api.zsxq.com/v2/files/218814882114411/download_url',
+      expect.objectContaining({
+        headers: expect.objectContaining({
+          Accept: 'application/json, text/plain, */*',
+        }),
+      }),
+    )
+  })
 })

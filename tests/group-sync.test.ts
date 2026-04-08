@@ -219,6 +219,36 @@ describe('group sync service', () => {
     ])
   })
 
+  it('stops pagination when a later page contains no newly discovered topics', async () => {
+    const fetchTopicPage = vi
+      .fn<
+        (groupId: string, cursor?: string) => Promise<{
+          topics: ImportedTopic[]
+          nextCursor?: string
+        }>
+      >()
+      .mockResolvedValueOnce({
+        topics: [
+          { topicId: 'topic-1', createTimeHint: '2026-04-02T10:00:00.000Z' },
+          { topicId: 'topic-2', createTimeHint: '2026-04-02T09:00:00.000Z' },
+        ],
+        nextCursor: 'cursor-a',
+      })
+      .mockResolvedValueOnce({
+        topics: [
+          { topicId: 'topic-1', createTimeHint: '2026-04-02T10:00:00.000Z' },
+          { topicId: 'topic-2', createTimeHint: '2026-04-02T09:00:00.000Z' },
+        ],
+        nextCursor: 'cursor-b',
+      })
+
+    const service = createGroupSyncService(fetchTopicPage)
+    const topics = await service.fetchAllTopics('group-cycle')
+
+    expect(fetchTopicPage).toHaveBeenCalledTimes(2)
+    expect(topics.map((topic) => topic.topicId)).toEqual(['topic-1', 'topic-2'])
+  })
+
   it('can cancel while waiting for a concurrency slot', async () => {
     const resolvers: Array<() => void> = []
     let cancelled = false
