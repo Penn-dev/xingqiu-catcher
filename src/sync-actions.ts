@@ -1,6 +1,6 @@
 import type { GroupStatusCard, GroupSyncMode, JobPhase } from '../shared/contracts.js'
 
-export type BatchConfirmMode = 'updatable' | 'visible'
+export type BatchConfirmMode = 'pending' | 'updatable' | 'visible'
 
 export function resolveSyncMode(card: GroupStatusCard): { mode: GroupSyncMode; since?: string } {
   if (card.state === '可更新' && card.localLatestTime) {
@@ -16,8 +16,12 @@ export function resolveSyncMode(card: GroupStatusCard): { mode: GroupSyncMode; s
 }
 
 export function buildBatchConfirmMessage(mode: BatchConfirmMode, count: number): string {
+  if (mode === 'pending') {
+    return `即将启动 ${count} 个“未下载”星球任务，确认继续吗？`
+  }
+
   if (mode === 'updatable') {
-    return `即将启动 ${count} 个“待抓取/可更新”星球任务，确认继续吗？`
+    return `即将启动 ${count} 个“可更新”星球任务，确认继续吗？`
   }
 
   return `即将启动当前列表中的 ${count} 个星球任务，确认继续吗？`
@@ -47,4 +51,3 @@ export function formatJobPhase(phase: JobPhase): string {
       return '处理中'
   }
 }
-

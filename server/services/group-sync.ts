@@ -16,12 +16,14 @@ export type GroupSyncContext = {
   mode?: GroupSyncMode
   since?: string
   onPhaseChange?: (phase: Extract<JobPhase, 'waiting-slot' | 'fetching-topics'>) => void
+  onDiscoveryProgress?: (progress: { pages: number; topics: number }) => void
   isCancelled?: () => boolean
 }
 
 type CreateGroupSyncServiceOptions = {
   readSettings?: () => Promise<GroupSyncRuntimeSettings>
   retryDelayMs?: number
+  slotPollMs?: number
 }
 
 class CancelledSyncError extends Error {
@@ -39,9 +41,8 @@ export function createGroupSyncService(fetchTopicPage: FetchTopicPage, options: 
       autoRetryCount: 0,
     }))
   const retryDelayMs = options.retryDelayMs ?? 300
-
+  const slotPollMs = options.slotPollMs ?? 120
   let runningCount = 0
-  const waiters: Array<() => void> = []
 
   async function fetchAllTopics(groupId: string, context: GroupSyncContext = {}): Promise<ImportedTopic[]> {
     return withConcurrencyLimit(
@@ -100,6 +101,11 @@ export function createGroupSyncService(fetchTopicPage: FetchTopicPage, options: 
         topics.push(topic)
       }
 
+      context.onDiscoveryProgress?.({
+        pages: page + 1,
+        topics: topics.length,
+      })
+
       if (shouldStopAfterPage) {
         return topics
       }
@@ -137,15 +143,12 @@ export function createGroupSyncService(fetchTopicPage: FetchTopicPage, options: 
       }
 
       context.onPhaseChange?.('waiting-slot')
-      await new Promise<void>((resolve) => {
-        waiters.push(resolve)
-      })
+      await delay(slotPollMs)
     }
   }
 
   function releaseSlot() {
     runningCount = Math.max(0, runningCount - 1)
-    waiters.shift()?.()
   }
 
   return {
@@ -219,4 +222,3 @@ function parseComparableTime(value: unknown): number | null {
 
   return null
 }
-

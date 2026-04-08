@@ -118,7 +118,9 @@ describe('group sync service', () => {
     expect(fetchTopicPage).toHaveBeenCalledTimes(1)
 
     resolvers.shift()?.()
-    await new Promise((resolve) => setTimeout(resolve, 10))
+    for (let attempt = 0; attempt < 20 && fetchTopicPage.mock.calls.length < 2; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 10))
+    }
     expect(fetchTopicPage).toHaveBeenCalledTimes(2)
 
     resolvers.shift()?.()
@@ -182,6 +184,41 @@ describe('group sync service', () => {
     expect(topics.map((topic) => topic.topicId)).toEqual(['topic-1'])
   })
 
+  it('reports topic discovery progress while paginating large groups', async () => {
+    const fetchTopicPage = vi
+      .fn<
+        (groupId: string, cursor?: string) => Promise<{
+          topics: ImportedTopic[]
+          nextCursor?: string
+        }>
+      >()
+      .mockResolvedValueOnce({
+        topics: [
+          { topicId: 'topic-1', createTimeHint: '2026-04-02T10:00:00.000Z' },
+          { topicId: 'topic-2', createTimeHint: '2026-04-02T09:00:00.000Z' },
+        ],
+        nextCursor: 'cursor-a',
+      })
+      .mockResolvedValueOnce({
+        topics: [
+          { topicId: 'topic-2', createTimeHint: '2026-04-02T09:00:00.000Z' },
+          { topicId: 'topic-3', createTimeHint: '2026-04-02T08:00:00.000Z' },
+        ],
+      })
+
+    const progress: Array<{ pages: number; topics: number }> = []
+    const service = createGroupSyncService(fetchTopicPage)
+    const topics = await service.fetchAllTopics('group-progress', {
+      onDiscoveryProgress: (nextProgress) => progress.push(nextProgress),
+    })
+
+    expect(topics.map((topic) => topic.topicId)).toEqual(['topic-1', 'topic-2', 'topic-3'])
+    expect(progress).toEqual([
+      { pages: 1, topics: 2 },
+      { pages: 2, topics: 3 },
+    ])
+  })
+
   it('can cancel while waiting for a concurrency slot', async () => {
     const resolvers: Array<() => void> = []
     let cancelled = false
@@ -207,6 +244,7 @@ describe('group sync service', () => {
         autoRetryCount: 0,
       }),
       retryDelayMs: 0,
+      slotPollMs: 5,
     })
 
     const first = service.fetchAllTopics('group-a')
@@ -216,9 +254,10 @@ describe('group sync service', () => {
 
     await new Promise((resolve) => setTimeout(resolve, 10))
     cancelled = true
-    resolvers.shift()?.()
 
-    await expect(first).resolves.toEqual([{ topicId: 'group-a-topic' }])
     await expect(second).rejects.toThrow('任务已停止')
+
+    resolvers.shift()?.()
+    await expect(first).resolves.toEqual([{ topicId: 'group-a-topic' }])
   })
 })

@@ -17,6 +17,14 @@ export type TopicImagePayload = {
   original?: TopicImageVariantPayload
 }
 
+export type TopicArticlePayload = {
+  title?: string
+  article_id?: string | number
+  article_url?: string
+  inline_article_url?: string
+  markdown?: string
+}
+
 export type TopicContentPayload = {
   text?: string
   owner?: TopicOwnerPayload
@@ -24,14 +32,6 @@ export type TopicContentPayload = {
   task_id?: string | number
   task_uid?: string | number
   article?: TopicArticlePayload
-}
-
-export type TopicArticlePayload = {
-  title?: string
-  article_id?: string | number
-  article_url?: string
-  inline_article_url?: string
-  markdown?: string
 }
 
 export type LocalizedArticleReference = {
@@ -139,6 +139,8 @@ export type JobSnapshot = {
   status: JobStatus
   phase: JobPhase
   total: number
+  discoveredPages?: number
+  discoveredTopics?: number
   completed: number
   successful: number
   failed: number
@@ -240,6 +242,8 @@ export const AUTOMATION_CONSOLE_API = {
   groupSync: (groupId: string) => `/api/groups/${encodeURIComponent(groupId)}/sync`,
   jobCancelPattern: '/api/jobs/:jobId/cancel',
   jobCancel: (jobId: string) => `/api/jobs/${encodeURIComponent(jobId)}/cancel`,
+  jobsStatus: '/api/jobs/status',
+  jobsCancel: '/api/jobs/cancel',
   groupPageModePattern: '/api/groups/:groupId/page-mode',
   groupPageMode: (groupId: string) => `/api/groups/${encodeURIComponent(groupId)}/page-mode`,
   jobPattern: '/api/jobs/:jobId',

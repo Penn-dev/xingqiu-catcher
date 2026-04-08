@@ -1,15 +1,60 @@
-import { startTransition, useCallback, useEffect, useMemo, useState } from 'react'
+import { startTransition, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import './App.css'
 
-import type { AppSettings, AuthSessionResponse, AuthStatusResponse, GroupStatusCard, GroupStatusResponse, JobSnapshot } from '../shared/contracts'
-import { ApiError, cancelJob, fetchAppSettings, fetchAuthSession, fetchAuthStatus, fetchGroupCards, fetchJob, openFileTarget, openGroupPageMode, openOutputDirectory, saveAppSettings, startAuthSession, syncGroup } from './api'
+import type {
+  AppSettings,
+  AuthSessionResponse,
+  AuthStatusResponse,
+  GroupStatusCard,
+  GroupStatusResponse,
+  JobSnapshot,
+} from '../shared/contracts'
+import {
+  cancelJob,
+  cancelJobs,
+  fetchAppSettings,
+  fetchAuthSession,
+  fetchAuthStatus,
+  fetchGroupCards,
+  fetchJobs,
+  openFileTarget,
+  openGroupPageMode,
+  openOutputDirectory,
+  saveAppSettings,
+  startAuthSession,
+  syncGroup,
+} from './api'
 import { formatAuthSource } from './app-ui'
-import { countGroupsByState, getBatchSyncTargets } from './group-board'
-import { countFinishedTasks, countRunningTasks, getLatestTask, getPollableJobIds, getStoppableTasks, mergeGroupTaskSnapshot, upsertGroupTask, type GroupTaskItem } from './task-board'
+import { countGroupsByState, getBatchSyncTargets, type GroupBatchMode } from './group-board'
 import { buildBatchConfirmMessage, formatJobPhase, resolveSyncMode } from './sync-actions'
+import {
+  countFinishedTasks,
+  countRunningTasks,
+  getPollableJobIds,
+  getPrimaryTask,
+  getSecondaryTasks,
+  getStoppableTasks,
+  mergeGroupTaskSnapshot,
+  paginateTasks,
+  upsertGroupTask,
+  type GroupTaskItem,
+} from './task-board'
 
 type GroupTab = 'joined' | 'managed'
 type GroupSort = 'priority' | 'name' | 'recentExport'
+type RefreshGroupCardsOptions = { silent?: boolean }
+type PendingAction =
+  | 'auth'
+  | 'groups'
+  | 'output'
+  | 'settings'
+  | 'batch-pending'
+  | 'batch-updatable'
+  | 'batch-visible'
+  | 'cancel-all'
+  | null
+
+const TASKS_PER_PAGE = 3
 
 function App() {
   const [authStatus, setAuthStatus] = useState<AuthStatusResponse | null>(null)
@@ -25,8 +70,17 @@ function App() {
   const [openingGroupIds, setOpeningGroupIds] = useState<string[]>([])
   const [pageModeGroupIds, setPageModeGroupIds] = useState<string[]>([])
   const [stoppingJobIds, setStoppingJobIds] = useState<string[]>([])
-  const [pendingAction, setPendingAction] = useState<string | null>(null)
+  const [taskPage, setTaskPage] = useState(1)
+  const [pendingAction, setPendingAction] = useState<PendingAction>(null)
   const [errorMessage, setErrorMessage] = useState<string | null>(null)
+  const pendingGroupRefreshRef = useRef<number | null>(null)
+  const groupRefreshInFlightRef = useRef(false)
+  const jobRefreshInFlightRef = useRef(false)
+  const lastPollingErrorAtRef = useRef(0)
+  const batchLaunchCancelledRef = useRef(false)
+  const suppressTerminalRefreshRef = useRef(false)
+  const groupTasksRef = useRef<GroupTaskItem[]>([])
+  const refreshedTerminalJobIdsRef = useRef<Set<string>>(new Set())
 
   const refreshAuthStatus = useCallback(async () => {
     try {
@@ -50,9 +104,16 @@ function App() {
     }
   }, [])
 
-  const refreshGroupCards = useCallback(async () => {
-    setPendingAction('groups')
-    setErrorMessage(null)
+  const refreshGroupCards = useCallback(async (options: RefreshGroupCardsOptions = {}) => {
+    if (groupRefreshInFlightRef.current) {
+      return
+    }
+
+    groupRefreshInFlightRef.current = true
+    if (!options.silent) {
+      setPendingAction('groups')
+      setErrorMessage(null)
+    }
 
     try {
       const response = await fetchGroupCards()
@@ -61,11 +122,27 @@ function App() {
         setGroupCardsUpdatedAt(response.updatedAt ?? new Date().toISOString())
       })
     } catch (error) {
-      setErrorMessage(resolveErrorMessage(error, '加载星球列表失败。'))
+      if (!options.silent) {
+        setErrorMessage(resolveErrorMessage(error, '加载星球列表失败。'))
+      }
     } finally {
-      setPendingAction(null)
+      groupRefreshInFlightRef.current = false
+      if (!options.silent) {
+        setPendingAction(null)
+      }
     }
   }, [])
+
+  const queueGroupCardsRefresh = useCallback(() => {
+    if (pendingGroupRefreshRef.current !== null) {
+      window.clearTimeout(pendingGroupRefreshRef.current)
+    }
+
+    pendingGroupRefreshRef.current = window.setTimeout(() => {
+      pendingGroupRefreshRef.current = null
+      void refreshGroupCards({ silent: true })
+    }, 350)
+  }, [refreshGroupCards])
 
   const refreshAuthSession = useCallback(
     async (sessionId: string) => {
@@ -76,97 +153,73 @@ function App() {
         })
 
         if (session.status === 'success') {
-          await Promise.all([refreshAuthStatus(), refreshGroupCards()])
+          await Promise.all([refreshAuthStatus(), refreshGroupCards({ silent: true })])
         }
       } catch (error) {
-        if (isNotFound(error)) {
-          return
-        }
-
         setErrorMessage(resolveErrorMessage(error, '刷新登录同步状态失败。'))
       }
     },
     [refreshAuthStatus, refreshGroupCards],
   )
 
-  const refreshGroupJob = useCallback(
-    async (jobId: string) => {
+  const refreshGroupJobs = useCallback(
+    async (jobIds: string[]) => {
+      if (jobIds.length === 0 || jobRefreshInFlightRef.current) {
+        return
+      }
+
+      jobRefreshInFlightRef.current = true
+
       try {
-        const snapshot = await fetchJob(jobId)
-        startTransition(() => {
-          setGroupTasks((current) => mergeGroupTaskSnapshot(current, jobId, snapshot))
+        const snapshots = await fetchJobs(jobIds)
+        const currentTasks = groupTasksRef.current
+        const shouldRefreshGroupCards = snapshots.some((snapshot) => {
+          if (['queued', 'running'].includes(snapshot.status)) {
+            refreshedTerminalJobIdsRef.current.delete(snapshot.jobId)
+            return false
+          }
+
+          if (!['success', 'failed'].includes(snapshot.status)) {
+            refreshedTerminalJobIdsRef.current.add(snapshot.jobId)
+            return false
+          }
+
+          if (refreshedTerminalJobIdsRef.current.has(snapshot.jobId)) {
+            return false
+          }
+
+          const previousTask = currentTasks.find((task) => task.jobId === snapshot.jobId)
+          const previousStatus = previousTask?.job?.status
+          const wasActive = !previousStatus || ['queued', 'running'].includes(previousStatus)
+
+          refreshedTerminalJobIdsRef.current.add(snapshot.jobId)
+          return wasActive
         })
 
-        if (!['queued', 'running'].includes(snapshot.status)) {
-          await refreshGroupCards()
+        startTransition(() => {
+          setGroupTasks((current) =>
+            snapshots.reduce((next, snapshot) => mergeGroupTaskSnapshot(next, snapshot.jobId, snapshot), current),
+          )
+        })
+
+        lastPollingErrorAtRef.current = 0
+        if (shouldRefreshGroupCards && !suppressTerminalRefreshRef.current) {
+          queueGroupCardsRefresh()
         }
       } catch (error) {
-        if (isNotFound(error)) {
-          return
+        const now = Date.now()
+        if (now - lastPollingErrorAtRef.current > 5000) {
+          lastPollingErrorAtRef.current = now
+          setErrorMessage(resolveErrorMessage(error, '任务状态刷新暂时中断，正在自动重试。'))
         }
-
-        setErrorMessage(resolveErrorMessage(error, '刷新任务进度失败。'))
+      } finally {
+        jobRefreshInFlightRef.current = false
       }
     },
-    [refreshGroupCards],
+    [],
   )
 
-  useEffect(() => {
-    void refreshAuthStatus()
-    void refreshAppSettings()
-  }, [refreshAuthStatus, refreshAppSettings])
-
-  useEffect(() => {
-    if (!authStatus?.loggedIn) {
-      startTransition(() => {
-        setGroupCards([])
-        setGroupCardsUpdatedAt(null)
-      })
-      return
-    }
-
-    void refreshGroupCards()
-  }, [authStatus?.loggedIn, refreshGroupCards])
-
-  useEffect(() => {
-    const sessionId = authSession?.sessionId
-    const sessionStatus = authSession?.status
-    if (!sessionId || !sessionStatus || !['pending', 'running'].includes(sessionStatus)) {
-      return undefined
-    }
-
-    void refreshAuthSession(sessionId)
-    const timer = window.setInterval(() => {
-      void refreshAuthSession(sessionId)
-    }, 1600)
-
-    return () => {
-      window.clearInterval(timer)
-    }
-  }, [authSession?.sessionId, authSession?.status, refreshAuthSession])
-
   const pollableJobIds = useMemo(() => getPollableJobIds(groupTasks), [groupTasks])
-
-  useEffect(() => {
-    if (pollableJobIds.length === 0) {
-      return undefined
-    }
-
-    for (const jobId of pollableJobIds) {
-      void refreshGroupJob(jobId)
-    }
-
-    const timer = window.setInterval(() => {
-      for (const jobId of pollableJobIds) {
-        void refreshGroupJob(jobId)
-      }
-    }, 1600)
-
-    return () => {
-      window.clearInterval(timer)
-    }
-  }, [pollableJobIds, refreshGroupJob])
-
   const visibleGroupCards = useMemo(() => {
     const query = groupSearch.trim().toLowerCase()
 
@@ -182,6 +235,10 @@ function App() {
       .sort((left, right) => compareGroupCards(left, right, groupSort))
   }, [activeTab, groupCards, groupSearch, groupSort])
   const groupStateSummary = useMemo(() => countGroupsByState(visibleGroupCards), [visibleGroupCards])
+  const pendingBatchTargets = useMemo(
+    () => getBatchSyncTargets(visibleGroupCards, groupTasks, syncingGroupIds, 'pending'),
+    [visibleGroupCards, groupTasks, syncingGroupIds],
+  )
   const updatableBatchTargets = useMemo(
     () => getBatchSyncTargets(visibleGroupCards, groupTasks, syncingGroupIds, 'updatable'),
     [visibleGroupCards, groupTasks, syncingGroupIds],
@@ -190,30 +247,87 @@ function App() {
     () => getBatchSyncTargets(visibleGroupCards, groupTasks, syncingGroupIds, 'visible'),
     [visibleGroupCards, groupTasks, syncingGroupIds],
   )
-
   const joinedCount = useMemo(() => groupCards.filter((card) => card.membership === 'joined').length, [groupCards])
   const managedCount = useMemo(() => groupCards.filter((card) => card.membership === 'managed').length, [groupCards])
-  const latestTask = useMemo(() => getLatestTask(groupTasks), [groupTasks])
+  const primaryTask = useMemo(() => getPrimaryTask(groupTasks), [groupTasks])
+  const secondaryTasks = useMemo(() => getSecondaryTasks(groupTasks, primaryTask?.jobId), [groupTasks, primaryTask?.jobId])
+  const pagedTasks = useMemo(() => paginateTasks(secondaryTasks, taskPage, TASKS_PER_PAGE), [secondaryTasks, taskPage])
   const stoppableTasks = useMemo(() => getStoppableTasks(groupTasks), [groupTasks])
-  const groupCardMap = useMemo(() => new Map(groupCards.map((card) => [card.groupId, card])), [groupCards])
-  const latestSnapshot = latestTask?.job ?? null
   const runningTaskCount = useMemo(() => countRunningTasks(groupTasks), [groupTasks])
   const finishedTaskCount = useMemo(() => countFinishedTasks(groupTasks), [groupTasks])
-  const recentSyncText = useMemo(
-    () => formatRecentSyncTime(authStatus, groupCardsUpdatedAt, latestSnapshot),
-    [authStatus, groupCardsUpdatedAt, latestSnapshot],
-  )
-  const taskStatusText =
-    runningTaskCount > 0
-      ? `${formatJobPhase(latestSnapshot?.phase ?? 'queued')}（${runningTaskCount} 个）`
-      : latestSnapshot
-        ? formatJobStatus(latestSnapshot.status, latestSnapshot.phase)
-        : '等待任务进度'
+  const groupCardMap = useMemo(() => new Map(groupCards.map((card) => [card.groupId, card])), [groupCards])
+  const latestSnapshot = primaryTask?.job ?? null
+  const recentSyncText = useMemo(() => formatRecentSyncTime(authStatus, groupCardsUpdatedAt, latestSnapshot), [authStatus, groupCardsUpdatedAt, latestSnapshot])
+  const taskStatusText = runningTaskCount > 0 ? `${formatJobPhase(latestSnapshot?.phase ?? 'queued')}（${runningTaskCount} 个）` : latestSnapshot ? formatJobStatus(latestSnapshot.status) : '等待任务进度'
   const taskStatusTone = runningTaskCount > 0 ? 'neutral' : latestSnapshot ? getJobTone(latestSnapshot.status) : 'neutral'
-  const progressPercent = latestSnapshot ? Math.round((latestSnapshot.completed / Math.max(latestSnapshot.total, 1)) * 100) : 0
-  const latestError = latestSnapshot?.error ?? findLatestFailedReason(latestSnapshot?.results ?? []) ?? '暂无错误'
 
-  async function handleLoginSync() {
+  useEffect(() => {
+    groupTasksRef.current = groupTasks
+  }, [groupTasks])
+
+  useEffect(() => {
+    void refreshAuthStatus()
+    void refreshAppSettings()
+  }, [refreshAuthStatus, refreshAppSettings])
+
+  useEffect(() => {
+    if (!authStatus?.loggedIn) {
+      startTransition(() => {
+        setGroupCards([])
+        setGroupCardsUpdatedAt(null)
+      })
+      return
+    }
+
+    void refreshGroupCards({ silent: true })
+  }, [authStatus?.loggedIn, refreshGroupCards])
+
+  useEffect(() => {
+    return () => {
+      if (pendingGroupRefreshRef.current !== null) {
+        window.clearTimeout(pendingGroupRefreshRef.current)
+      }
+    }
+  }, [])
+
+  useEffect(() => {
+    const sessionId = authSession?.sessionId
+    if (!sessionId || !authSession?.status || !['pending', 'running'].includes(authSession.status)) {
+      return undefined
+    }
+
+    void refreshAuthSession(sessionId)
+    const timer = window.setInterval(() => {
+      void refreshAuthSession(sessionId)
+    }, 1600)
+
+    return () => window.clearInterval(timer)
+  }, [authSession?.sessionId, authSession?.status, refreshAuthSession])
+
+  useEffect(() => {
+    if (pollableJobIds.length === 0) {
+      if (suppressTerminalRefreshRef.current) {
+        suppressTerminalRefreshRef.current = false
+        queueGroupCardsRefresh()
+      }
+      return undefined
+    }
+
+    void refreshGroupJobs(pollableJobIds)
+    const timer = window.setInterval(() => {
+      void refreshGroupJobs(pollableJobIds)
+    }, 1600)
+
+    return () => window.clearInterval(timer)
+  }, [pollableJobIds, refreshGroupJobs])
+
+  useEffect(() => {
+    if (taskPage !== pagedTasks.page) {
+      setTaskPage(pagedTasks.page)
+    }
+  }, [pagedTasks.page, taskPage])
+
+  const handleLoginSync = useCallback(async () => {
     setPendingAction('auth')
     setErrorMessage(null)
 
@@ -227,9 +341,9 @@ function App() {
     } finally {
       setPendingAction(null)
     }
-  }
+  }, [])
 
-  async function handleOpenOutput() {
+  const handleOpenOutput = useCallback(async () => {
     setPendingAction('output')
     setErrorMessage(null)
 
@@ -240,9 +354,9 @@ function App() {
     } finally {
       setPendingAction(null)
     }
-  }
+  }, [])
 
-  async function handleSaveSettings() {
+  const handleSaveSettings = useCallback(async () => {
     if (!appSettings) {
       return
     }
@@ -251,129 +365,175 @@ function App() {
     setErrorMessage(null)
 
     try {
-      const saved = await saveAppSettings(appSettings)
+      const next = await saveAppSettings(appSettings)
       startTransition(() => {
-        setAppSettings(saved)
+        setAppSettings(next)
       })
     } catch (error) {
       setErrorMessage(resolveErrorMessage(error, '保存应用设置失败。'))
     } finally {
       setPendingAction(null)
     }
-  }
+  }, [appSettings])
 
-  async function startGroupSync(card: GroupStatusCard, options: { suppressErrorToast?: boolean } = {}) {
-    setSyncingGroupIds((current) => (current.includes(card.groupId) ? current : [...current, card.groupId]))
-    if (!options.suppressErrorToast) {
-      setErrorMessage(null)
-    }
+  const startGroupSync = useCallback(
+    async (card: GroupStatusCard, options: { suppressErrorToast?: boolean } = {}) => {
+      setSyncingGroupIds((current) => (current.includes(card.groupId) ? current : [...current, card.groupId]))
+      if (!options.suppressErrorToast) {
+        setErrorMessage(null)
+      }
 
-    try {
-      const syncOptions = resolveSyncMode(card)
-      const response = await syncGroup(card.groupId, {
-        groupName: card.name,
-        groupDescription: card.description || undefined,
-        mode: syncOptions.mode,
-        since: syncOptions.since,
-      })
+      try {
+        const syncOptions = resolveSyncMode(card)
+        const response = await syncGroup(card.groupId, {
+          groupName: card.name,
+          groupDescription: card.description || undefined,
+          mode: syncOptions.mode,
+          since: syncOptions.since,
+        })
 
-      startTransition(() => {
-        setGroupTasks((current) =>
-          upsertGroupTask(current, {
+        if (batchLaunchCancelledRef.current) {
+          const snapshot = await cancelJob(response.jobId)
+          const nextTask: GroupTaskItem = {
             groupId: card.groupId,
             groupName: card.name,
             jobId: response.jobId,
-            job: null,
+            job: snapshot,
             createdAt: new Date().toISOString(),
-          }),
-        )
-      })
-      return true
-    } catch (error) {
-      if (!options.suppressErrorToast) {
-        setErrorMessage(resolveErrorMessage(error, '启动星球抓取失败。'))
+          }
+          startTransition(() => {
+            setGroupTasks((current) => upsertGroupTask(current, nextTask))
+          })
+          return nextTask
+        }
+
+        const nextTask: GroupTaskItem = {
+          groupId: card.groupId,
+          groupName: card.name,
+          jobId: response.jobId,
+          job: null,
+          createdAt: new Date().toISOString(),
+        }
+
+        startTransition(() => {
+          setGroupTasks((current) => upsertGroupTask(current, nextTask))
+        })
+
+        return nextTask
+      } catch (error) {
+        if (!options.suppressErrorToast) {
+          setErrorMessage(resolveErrorMessage(error, '启动星球抓取失败。'))
+        }
+        throw error
+      } finally {
+        setSyncingGroupIds((current) => current.filter((groupId) => groupId !== card.groupId))
       }
-      throw error
-    } finally {
-      setSyncingGroupIds((current) => current.filter((groupId) => groupId !== card.groupId))
-    }
-  }
+    },
+    [],
+  )
 
-  async function handleSyncGroup(card: GroupStatusCard) {
-    try {
-      await startGroupSync(card)
-    } catch {
-      // 单个星球启动失败时，错误文案已经在内部处理。
-    }
-  }
+  const handleSyncGroup = useCallback(
+    async (card: GroupStatusCard) => {
+      batchLaunchCancelledRef.current = false
+      try {
+        await startGroupSync(card)
+      } catch {
+        // 错误文案由 startGroupSync 负责展示
+      }
+    },
+    [startGroupSync],
+  )
 
-  async function handleSyncBatch(cards: GroupStatusCard[], mode: 'updatable' | 'visible') {
-    if (cards.length === 0) {
+  const handleSyncBatch = useCallback(
+    async (cards: GroupStatusCard[], mode: GroupBatchMode) => {
+      if (cards.length === 0) {
+        return
+      }
+
+      if (!window.confirm(buildBatchConfirmMessage(mode, cards.length))) {
+        return
+      }
+
+      batchLaunchCancelledRef.current = false
+      setPendingAction(mode === 'pending' ? 'batch-pending' : mode === 'updatable' ? 'batch-updatable' : 'batch-visible')
+      setErrorMessage(null)
+
+      let failedCount = 0
+      for (const card of cards) {
+        if (batchLaunchCancelledRef.current) {
+          break
+        }
+
+        try {
+          await startGroupSync(card, { suppressErrorToast: true })
+        } catch {
+          failedCount += 1
+        }
+      }
+
+      if (failedCount > 0) {
+        setErrorMessage(`批量任务已启动 ${cards.length - failedCount} 个星球，${failedCount} 个启动失败。`)
+      }
+
+      setPendingAction(null)
+    },
+    [startGroupSync],
+  )
+
+  const handleCancelTask = useCallback(
+    async (task: GroupTaskItem) => {
+      setStoppingJobIds((current) => (current.includes(task.jobId) ? current : [...current, task.jobId]))
+      setErrorMessage(null)
+
+      try {
+        const snapshot = await cancelJob(task.jobId)
+        startTransition(() => {
+          setGroupTasks((current) => mergeGroupTaskSnapshot(current, task.jobId, snapshot))
+        })
+      } catch (error) {
+        setErrorMessage(resolveErrorMessage(error, '停止抓取失败。'))
+      } finally {
+        setStoppingJobIds((current) => current.filter((jobId) => jobId !== task.jobId))
+      }
+    },
+    [],
+  )
+
+  const handleCancelAllTasks = useCallback(async () => {
+    const currentStoppableTasks = getStoppableTasks(groupTasks)
+    if (currentStoppableTasks.length === 0) {
       return
     }
 
-    if (!window.confirm(buildBatchConfirmMessage(mode, cards.length))) {
+    if (!window.confirm(`即将停止 ${currentStoppableTasks.length} 个进行中或排队中的任务，确认继续吗？`)) {
       return
     }
 
-    setPendingAction(mode === 'updatable' ? 'batch-updatable' : 'batch-visible')
-    setErrorMessage(null)
-
-    const results = await Promise.allSettled(cards.map(async (card) => startGroupSync(card, { suppressErrorToast: true })))
-    const failedCount = results.filter((result) => result.status === 'rejected').length
-
-    if (failedCount > 0) {
-      setErrorMessage(`批量任务已启动 ${cards.length - failedCount} 个星球，${failedCount} 个启动失败。`)
-    }
-
-    setPendingAction(null)
-  }
-
-  async function handleCancelTask(task: GroupTaskItem) {
-    setStoppingJobIds((current) => (current.includes(task.jobId) ? current : [...current, task.jobId]))
-    setErrorMessage(null)
-
-    try {
-      const snapshot = await cancelJob(task.jobId)
-      startTransition(() => {
-        setGroupTasks((current) => mergeGroupTaskSnapshot(current, task.jobId, snapshot))
-      })
-      await refreshGroupCards()
-    } catch (error) {
-      setErrorMessage(resolveErrorMessage(error, '停止抓取失败。'))
-    } finally {
-      setStoppingJobIds((current) => current.filter((jobId) => jobId !== task.jobId))
-    }
-  }
-
-  async function handleCancelAllTasks() {
-    if (stoppableTasks.length === 0) {
-      return
-    }
-
-    if (!window.confirm(`即将停止 ${stoppableTasks.length} 个进行中或排队中的任务，确认继续吗？`)) {
-      return
+    batchLaunchCancelledRef.current = true
+    suppressTerminalRefreshRef.current = true
+    if (pendingGroupRefreshRef.current !== null) {
+      window.clearTimeout(pendingGroupRefreshRef.current)
+      pendingGroupRefreshRef.current = null
     }
 
     setPendingAction('cancel-all')
     setErrorMessage(null)
 
     try {
-      const snapshots = await Promise.all(stoppableTasks.map((task) => cancelJob(task.jobId)))
+      const snapshots = await cancelJobs(currentStoppableTasks.map((task) => task.jobId))
       startTransition(() => {
         setGroupTasks((current) =>
-          snapshots.reduce((next, snapshot, index) => mergeGroupTaskSnapshot(next, stoppableTasks[index]!.jobId, snapshot), current),
+          snapshots.reduce((next, snapshot) => mergeGroupTaskSnapshot(next, snapshot.jobId, snapshot), current),
         )
       })
-      await refreshGroupCards()
     } catch (error) {
       setErrorMessage(resolveErrorMessage(error, '全部停止失败。'))
     } finally {
       setPendingAction(null)
     }
-  }
+  }, [groupTasks])
 
-  async function handleOpenLocalHome(card: GroupStatusCard) {
+  const handleOpenLocalHome = useCallback(async (card: GroupStatusCard) => {
     if (!card.localHomePath) {
       return
     }
@@ -388,9 +548,9 @@ function App() {
     } finally {
       setOpeningGroupIds((current) => current.filter((groupId) => groupId !== card.groupId))
     }
-  }
+  }, [])
 
-  async function handleOpenPageMode(groupId: string) {
+  const handleOpenPageMode = useCallback(async (groupId: string) => {
     setPageModeGroupIds((current) => (current.includes(groupId) ? current : [...current, groupId]))
     setErrorMessage(null)
 
@@ -399,28 +559,26 @@ function App() {
     } catch (error) {
       setErrorMessage(resolveErrorMessage(error, '打开页面兜底模式失败。'))
     } finally {
-      setPageModeGroupIds((current) => current.filter((currentGroupId) => currentGroupId !== groupId))
+      setPageModeGroupIds((current) => current.filter((item) => item !== groupId))
     }
-  }
+  }, [])
 
-  async function handleRetryTask(task: GroupTaskItem) {
-    const card = groupCardMap.get(task.groupId)
-    if (card) {
-      await handleSyncGroup(card)
-      return
-    }
+  const handleRetryTask = useCallback(
+    async (task: GroupTaskItem) => {
+      const card = groupCardMap.get(task.groupId)
+      const fallbackCard: GroupStatusCard = card ?? {
+        groupId: task.groupId,
+        name: task.groupName,
+        description: '',
+        membership: activeTab,
+        localTopicCount: 0,
+        state: '未下载',
+      }
 
-    const fallbackCard: GroupStatusCard = {
-      groupId: task.groupId,
-      name: task.groupName,
-      description: '',
-      membership: activeTab,
-      localTopicCount: 0,
-      state: '未下载',
-    }
-
-    await handleSyncGroup(fallbackCard)
-  }
+      await handleSyncGroup(fallbackCard)
+    },
+    [activeTab, groupCardMap, handleSyncGroup],
+  )
 
   return (
     <div className="console-shell">
@@ -428,21 +586,14 @@ function App() {
         <div className="hero-banner__copy">
           <p className="eyebrow">知识星球自动化控制台</p>
           <h1>星球同步控制台</h1>
-          <p className="hero-banner__lead">
-            登录同步、星球列表和抓取任务放在同一屏查看。先登录，再选星球，然后一键抓取或更新本地导出。
-          </p>
-
+          <p className="hero-banner__lead">登录同步、星球列表和抓取任务在同一屏查看。先登录，再选星球，然后一键抓取或更新本地导出。</p>
           <div className="hero-banner__status-row">
             <InfoChip label="登录状态" value={authStatus?.loggedIn ? '已登录' : '未登录'} tone={authStatus?.loggedIn ? 'good' : 'warn'} />
             <InfoChip label="最近同步时间" value={recentSyncText} tone="neutral" />
             <InfoChip label="星球数量" value={`${groupCards.length}`} tone="neutral" />
           </div>
-
-          <p className="hero-banner__subtle">
-            {authStatus?.source ? `同步来源：${formatAuthSource(authStatus.source)}` : '先完成登录同步，再刷新星球列表。'}
-          </p>
+          <p className="hero-banner__subtle">{authStatus?.source ? `同步来源：${formatAuthSource(authStatus.source)}` : '先完成登录同步，再刷新星球列表。'}</p>
         </div>
-
         <div className="hero-banner__actions">
           <button className="button" onClick={() => void handleLoginSync()} disabled={pendingAction === 'auth'}>
             {pendingAction === 'auth' ? '正在同步...' : authStatus?.loggedIn ? '重新同步' : '登录知识星球'}
@@ -456,6 +607,8 @@ function App() {
         </div>
       </header>
 
+      {errorMessage ? <div className="error-banner">{errorMessage}</div> : null}
+
       <main className="console-grid">
         <section className="panel panel--list">
           <div className="panel__header">
@@ -467,14 +620,8 @@ function App() {
             <div className="panel__tools">
               <label className="field">
                 <span>搜索</span>
-                <input
-                  type="search"
-                  value={groupSearch}
-                  onChange={(event) => setGroupSearch(event.target.value)}
-                  placeholder="输入星球名称、简介或星球 ID"
-                />
+                <input type="search" value={groupSearch} onChange={(event) => setGroupSearch(event.target.value)} placeholder="输入星球名称、简介或星球 ID" />
               </label>
-
               <label className="field">
                 <span>排序</span>
                 <select value={groupSort} onChange={(event) => setGroupSort(event.target.value as GroupSort)}>
@@ -495,88 +642,71 @@ function App() {
             </div>
 
             <div className="list-actions__buttons">
-              <button
-                className="button button--ghost"
-                onClick={() => void refreshGroupCards()}
-                disabled={pendingAction === 'groups'}
-              >
+              <button className="button button--ghost" onClick={() => void refreshGroupCards()} disabled={pendingAction === 'groups'}>
                 {pendingAction === 'groups' ? '正在刷新...' : '刷新状态'}
               </button>
-              <button
-                className="button button--ghost"
-                onClick={() => void handleSyncBatch(updatableBatchTargets, 'updatable')}
-                disabled={updatableBatchTargets.length === 0 || pendingAction === 'batch-updatable'}
-              >
-                {pendingAction === 'batch-updatable' ? '正在启动...' : `抓取可更新（${updatableBatchTargets.length}）`}
+              <button className="button button--ghost" onClick={() => void handleSyncBatch(pendingBatchTargets, 'pending')} disabled={pendingAction === 'batch-pending' || pendingBatchTargets.length === 0}>
+                {pendingAction === 'batch-pending' ? '正在启动...' : `抓取未下载（${pendingBatchTargets.length}）`}
               </button>
-              <button
-                className="button"
-                onClick={() => void handleSyncBatch(visibleBatchTargets, 'visible')}
-                disabled={visibleBatchTargets.length === 0 || pendingAction === 'batch-visible'}
-              >
+              <button className="button button--ghost" onClick={() => void handleSyncBatch(updatableBatchTargets, 'updatable')} disabled={pendingAction === 'batch-updatable' || updatableBatchTargets.length === 0}>
+                {pendingAction === 'batch-updatable' ? '正在启动...' : `抓取更新（${updatableBatchTargets.length}）`}
+              </button>
+              <button className="button" onClick={() => void handleSyncBatch(visibleBatchTargets, 'visible')} disabled={pendingAction === 'batch-visible' || visibleBatchTargets.length === 0}>
                 {pendingAction === 'batch-visible' ? '正在启动...' : `抓取当前列表（${visibleBatchTargets.length}）`}
               </button>
             </div>
           </div>
 
           <div className="tabs">
-            <button className={`tab ${activeTab === 'joined' ? 'tab--active' : ''}`} onClick={() => setActiveTab('joined')}>
-              我加入的星球 <span>{joinedCount}</span>
+            <button type="button" className={`tab ${activeTab === 'joined' ? 'tab--active' : ''}`} onClick={() => setActiveTab('joined')}>
+              我加入的星球
+              <span>{joinedCount}</span>
             </button>
-            <button className={`tab ${activeTab === 'managed' ? 'tab--active' : ''}`} onClick={() => setActiveTab('managed')}>
-              我创建或管理的星球 <span>{managedCount}</span>
+            <button type="button" className={`tab ${activeTab === 'managed' ? 'tab--active' : ''}`} onClick={() => setActiveTab('managed')}>
+              我创建或管理的星球
+              <span>{managedCount}</span>
             </button>
           </div>
 
-          {visibleGroupCards.length > 0 ? (
+          {visibleGroupCards.length === 0 ? (
+            <div className="empty-state">
+              <strong>没有找到星球</strong>
+              <p>尝试换个关键词，或者刷新一次星球列表。</p>
+            </div>
+          ) : (
             <div className="card-grid">
               {visibleGroupCards.map((card) => {
-                const stateText = resolveGroupState(card)
-                const statusTone = getStateTone(stateText)
                 const isSyncing = syncingGroupIds.includes(card.groupId)
                 const isOpening = openingGroupIds.includes(card.groupId)
                 const isPageModeOpening = pageModeGroupIds.includes(card.groupId)
-                const activeTask = getActiveTaskForGroup(groupTasks, card.groupId)
+                const isBusy = isSyncing || groupTasks.some((task) => task.groupId === card.groupId && (!task.job || ['queued', 'running'].includes(task.job.status)))
+                const actionLabel = card.state === '未下载' ? '抓取' : card.state === '可更新' ? '更新' : '重新同步'
+                const statusTone = card.state === '已最新' ? 'good' : card.state === '可更新' ? 'warn' : 'neutral'
 
                 return (
-                  <article key={card.groupId} className={`group-card ${isTrackedTaskGroup(groupTasks, card.groupId) ? 'group-card--active' : ''}`}>
+                  <article key={card.groupId} className="group-card">
                     <div className="group-card__top">
                       <div>
                         <h3>{card.name}</h3>
                         <p>{card.description || '暂无简介'}</p>
                       </div>
-                      <StatusPill label="状态" value={stateText} tone={statusTone} />
+                      <InfoChip label="状态" value={card.state} tone={statusTone} />
                     </div>
 
-                    <div className="group-card__meta">
+                    <dl className="meta-grid">
                       <MetaRow label="星球 ID" value={card.groupId} />
                       <MetaRow label="本地帖子数" value={formatCount(card.localTopicCount)} />
-                      <MetaRow label="线上帖子数" value={formatCount(card.remoteTopicCount, true)} />
-                      <MetaRow label="上次导出时间" value={formatDateTime(card.exportedAt ?? card.localLatestTime)} />
-                    </div>
+                      <MetaRow label="线上帖子数" value={card.remoteTopicCount ? formatCount(card.remoteTopicCount) : '未知'} />
+                      <MetaRow label="上次导出时间" value={card.exportedAt ? formatDateTime(card.exportedAt) ?? card.exportedAt : '暂无'} />
+                    </dl>
 
                     <div className="group-card__actions">
-                      <button className="button" onClick={() => void handleSyncGroup(card)} disabled={isSyncing || Boolean(activeTask)}>
-                        {isSyncing || activeTask ? '抓取中...' : stateText === '未下载' ? '抓取' : '更新'}
+                      <button className="button" onClick={() => void handleSyncGroup(card)} disabled={isBusy}>
+                        {isBusy ? '抓取中...' : actionLabel}
                       </button>
-                      {activeTask ? (
-                        <button
-                          className="button button--ghost"
-                          onClick={() => void handleCancelTask(activeTask)}
-                          disabled={stoppingJobIds.includes(activeTask.jobId)}
-                        >
-                          {stoppingJobIds.includes(activeTask.jobId) ? '正在停止...' : '停止抓取'}
-                        </button>
-                      ) : null}
-                      {card.localHomePath ? (
-                        <button className="button button--ghost" onClick={() => void handleOpenLocalHome(card)} disabled={isOpening}>
-                          {isOpening ? '正在打开...' : '打开本地主页'}
-                        </button>
-                      ) : (
-                        <button className="button button--ghost" disabled>
-                          暂无本地主页
-                        </button>
-                      )}
+                      <button className="button button--ghost" onClick={() => void handleOpenLocalHome(card)} disabled={!card.localHomePath || isOpening}>
+                        {isOpening ? '正在打开...' : '打开本地主页'}
+                      </button>
                       <button className="button button--ghost" onClick={() => void handleOpenPageMode(card.groupId)} disabled={isPageModeOpening}>
                         {isPageModeOpening ? '正在打开...' : '页面兜底'}
                       </button>
@@ -585,19 +715,16 @@ function App() {
                 )
               })}
             </div>
-          ) : (
-            <EmptyState title="没有找到星球" description="试试换个关键词，或者刷新一次星球列表。" />
           )}
         </section>
-
-        <section className="panel panel--task">
-          <section className="settings-card">
+        <aside className="panel panel--task">
+          <div className="settings-card">
             <div className="panel__header">
               <div>
                 <p className="panel__kicker">应用设置</p>
                 <h2>桌面版预留配置</h2>
               </div>
-              <button className="button" onClick={() => void handleSaveSettings()} disabled={!appSettings || pendingAction === 'settings'}>
+              <button className="button" onClick={() => void handleSaveSettings()} disabled={pendingAction === 'settings' || !appSettings}>
                 {pendingAction === 'settings' ? '正在保存...' : '保存设置'}
               </button>
             </div>
@@ -605,103 +732,33 @@ function App() {
             {appSettings ? (
               <div className="settings-grid">
                 <label className="field field--checkbox">
-                  <span>保留登录态</span>
-                  <input
-                    type="checkbox"
-                    checked={appSettings.preserveLogin}
-                    onChange={(event) =>
-                      setAppSettings((current) =>
-                        current
-                          ? {
-                              ...current,
-                              preserveLogin: event.target.checked,
-                            }
-                          : current,
-                      )
-                    }
-                  />
+                  <span>保留登录状态</span>
+                  <input type="checkbox" checked={appSettings.preserveLogin} onChange={(event) => setAppSettings((current) => (current ? { ...current, preserveLogin: event.target.checked } : current))} />
                 </label>
-
                 <label className="field">
                   <span>并发抓取数</span>
-                  <input
-                    type="number"
-                    min={1}
-                    max={6}
-                    value={appSettings.maxConcurrentGroups}
-                    onChange={(event) =>
-                      setAppSettings((current) =>
-                        current
-                          ? {
-                              ...current,
-                              maxConcurrentGroups: Number(event.target.value || current.maxConcurrentGroups),
-                            }
-                          : current,
-                      )
-                    }
-                  />
+                  <input type="number" min={1} max={6} value={appSettings.maxConcurrentGroups} onChange={(event) => setAppSettings((current) => (current ? { ...current, maxConcurrentGroups: Number(event.target.value || current.maxConcurrentGroups) } : current))} />
                 </label>
-
                 <label className="field">
                   <span>自动重试次数</span>
-                  <input
-                    type="number"
-                    min={0}
-                    max={5}
-                    value={appSettings.autoRetryCount}
-                    onChange={(event) =>
-                      setAppSettings((current) =>
-                        current
-                          ? {
-                              ...current,
-                              autoRetryCount: Number(event.target.value || current.autoRetryCount),
-                            }
-                          : current,
-                      )
-                    }
-                  />
+                  <input type="number" min={0} max={5} value={appSettings.autoRetryCount} onChange={(event) => setAppSettings((current) => (current ? { ...current, autoRetryCount: Number(event.target.value || current.autoRetryCount) } : current))} />
                 </label>
-
                 <label className="field field--full">
                   <span>Markdown 导出目录</span>
-                  <input
-                    type="text"
-                    value={appSettings.markdownOutputDir}
-                    onChange={(event) =>
-                      setAppSettings((current) =>
-                        current
-                          ? {
-                              ...current,
-                              markdownOutputDir: event.target.value,
-                            }
-                          : current,
-                      )
-                    }
-                  />
+                  <input type="text" value={appSettings.markdownOutputDir} onChange={(event) => setAppSettings((current) => (current ? { ...current, markdownOutputDir: event.target.value } : current))} />
                 </label>
-
                 <label className="field field--full">
                   <span>HTML 导出目录</span>
-                  <input
-                    type="text"
-                    value={appSettings.htmlOutputDir}
-                    onChange={(event) =>
-                      setAppSettings((current) =>
-                        current
-                          ? {
-                              ...current,
-                              htmlOutputDir: event.target.value,
-                            }
-                          : current,
-                      )
-                    }
-                  />
+                  <input type="text" value={appSettings.htmlOutputDir} onChange={(event) => setAppSettings((current) => (current ? { ...current, htmlOutputDir: event.target.value } : current))} />
                 </label>
               </div>
             ) : (
-              <EmptyState title="暂无应用设置" description="工具启动后会自动读取本地设置，你也可以在这里修改后保存。" compact />
+              <div className="empty-state">
+                <strong>尚未加载应用设置</strong>
+                <p>稍后会自动重试，也可以刷新页面后再次打开。</p>
+              </div>
             )}
-          </section>
+          </div>
 
           <div className="panel__header">
             <div>
@@ -709,140 +766,247 @@ function App() {
               <h2>当前抓取任务</h2>
             </div>
             <div className="panel__header-actions">
-              <StatusPill label="任务状态" value={taskStatusText} tone={taskStatusTone} />
-              {stoppableTasks.length > 0 ? (
-                <button className="button button--ghost" onClick={() => void handleCancelAllTasks()} disabled={pendingAction === 'cancel-all'}>
-                  {pendingAction === 'cancel-all' ? '正在停止...' : '全部停止'}
-                </button>
-              ) : null}
+              <InfoChip label="任务状态" value={taskStatusText} tone={taskStatusTone} />
+              <button className="button button--ghost" onClick={() => void handleCancelAllTasks()} disabled={pendingAction === 'cancel-all' || stoppableTasks.length === 0}>
+                {pendingAction === 'cancel-all' ? '正在停止...' : '全部停止'}
+              </button>
             </div>
           </div>
 
-          {groupTasks.length > 0 ? (
-            <>
-              <div className="task-summary">
-                <div>
-                  <p>最近任务</p>
-                  <strong>{latestTask?.groupName ?? '暂无任务'}</strong>
-                  <span>{latestTask ? `星球 ID：${latestTask.groupId}` : '等待新的抓取任务'}</span>
-                  <span>{latestTask ? `任务编号：${latestTask.jobId}` : '任务创建后会显示在这里'}</span>
-                </div>
-
-                <div className="task-summary__meta">
-                  <InfoChip label="进行中" value={`${runningTaskCount}`} tone="neutral" />
-                  <InfoChip label="已完成" value={`${finishedTaskCount}`} tone="good" />
-                  <InfoChip label="累计任务" value={`${groupTasks.length}`} tone="neutral" />
-                </div>
-              </div>
-
-              <div className="progress-bar" aria-label="最近任务进度">
-                <div className="progress-bar__fill" style={{ width: `${progressPercent}%` }} />
-              </div>
-
-              <div className="task-stats">
-                <StatCard label="开始时间" value={formatDateTime(latestSnapshot?.startedAt)} />
-                <StatCard label="结束时间" value={formatDateTime(latestSnapshot?.endedAt)} />
-                <StatCard label="导出目录" value={latestSnapshot?.outputDir ?? '等待任务返回'} />
-              </div>
-
-              <section className="task-block">
-                <h3>任务列表</h3>
-                <div className="task-list">
-                  {groupTasks.map((task) => {
-                    const snapshot = task.job
-                    const statusText = snapshot ? formatJobStatus(snapshot.status, snapshot.phase) : '等待排队'
-                    const statusTone = snapshot ? getJobTone(snapshot.status) : 'neutral'
-                    const phaseText = snapshot ? formatJobPhase(snapshot.phase) : '准备任务'
-                    const progress = snapshot ? `${snapshot.completed}/${snapshot.total}` : '等待中'
-                    const latestTaskFailure = snapshot?.error ?? findLatestFailedReason(snapshot?.results ?? [])
-                    const canRetry = !snapshot || snapshot.status === 'failed'
-                    const isRetrying = syncingGroupIds.includes(task.groupId)
-                    const isPageModeOpening = pageModeGroupIds.includes(task.groupId)
-                    const isStopping = stoppingJobIds.includes(task.jobId)
-
-                    return (
-                      <article key={task.jobId} className="task-list__item">
-                        <div className="task-list__heading">
-                          <div>
-                            <strong>{task.groupName}</strong>
-                            <p>{`星球 ID：${task.groupId}`}</p>
-                          </div>
-                          <StatusPill label="状态" value={statusText} tone={statusTone} />
-                        </div>
-
-                        <div className="task-list__meta">
-                          <MetaRow label="任务编号" value={task.jobId} />
-                          <MetaRow label="当前阶段" value={phaseText} />
-                          <MetaRow label="进度" value={progress} />
-                          <MetaRow label="成功 / 失败" value={snapshot ? `${snapshot.successful} / ${snapshot.failed}` : '0 / 0'} />
-                        </div>
-
-                        <p className={`task-list__error ${latestTaskFailure ? 'task-list__error--warn' : ''}`}>
-                          {latestTaskFailure ?? '暂无错误'}
-                        </p>
-
-                        <div className="task-list__actions">
-                          <button className="button button--ghost" onClick={() => void handleCancelTask(task)} disabled={!snapshot || !['queued', 'running'].includes(snapshot.status) || isStopping}>
-                            {isStopping ? '正在停止...' : '停止抓取'}
-                          </button>
-                          <button className="button button--ghost" onClick={() => void handleRetryTask(task)} disabled={!canRetry || isRetrying}>
-                            {isRetrying ? '正在启动...' : '手动重试'}
-                          </button>
-                          <button className="button button--ghost" onClick={() => void handleOpenPageMode(task.groupId)} disabled={isPageModeOpening}>
-                            {isPageModeOpening ? '正在打开...' : '页面兜底'}
-                          </button>
-                        </div>
-                      </article>
-                    )
-                  })}
-                </div>
-              </section>
-
-              <section className="task-block">
-                <h3>最近结果</h3>
-                {latestSnapshot?.results?.length ? (
-                  <div className="result-list">
-                    {latestSnapshot.results.slice(-8).reverse().map((result) => (
-                      <article key={`${result.topicId}-${result.status}`} className="result-row">
-                        <div>
-                          <strong>{result.title ?? result.topicId}</strong>
-                          <p>{result.status === 'success' ? '成功' : '失败'}</p>
-                        </div>
-                        <span>{result.status === 'success' ? result.filePath ?? result.htmlFilePath ?? '已生成' : result.reason ?? '未知错误'}</span>
-                      </article>
-                    ))}
+          <div className="task-panel">
+            {primaryTask ? (
+                <article className="task-summary">
+                  <div className="task-summary__header">
+                    <div>
+                      <p className="panel__kicker">最近任务</p>
+                      <h3>{primaryTask.groupName}</h3>
+                      <p>星球 ID：{primaryTask.groupId}｜任务编号：{primaryTask.jobId}</p>
+                    </div>
+                    <InfoChip label="状态" value={primaryTask.job ? formatJobStatus(primaryTask.job.status) : '等待开始'} tone={primaryTask.job ? getJobTone(primaryTask.job.status) : 'neutral'} />
                   </div>
-                ) : (
-                  <EmptyState title="还没有结果" description="同步开始后，这里会显示每条结果和对应的错误。" compact />
-                )}
-              </section>
+                  <div className="task-summary__stats">
+                    <InfoChip label="进行中" value={`${runningTaskCount}`} tone={runningTaskCount > 0 ? 'warn' : 'neutral'} />
+                    <InfoChip label="已完成" value={`${finishedTaskCount}`} tone="good" />
+                    <InfoChip label="累计任务" value={`${groupTasks.length}`} tone="neutral" />
+                  </div>
+                  <div className="progress-bar" aria-hidden="true">
+                    <span style={{ width: `${primaryTask.job ? Math.round((primaryTask.job.completed / Math.max(primaryTask.job.total, 1)) * 100) : 0}%` }} />
+                  </div>
+                  <dl className="task-summary__details">
+                    <MetaRow label="开始时间" value={primaryTask.job?.startedAt ? formatDateTime(primaryTask.job.startedAt) ?? primaryTask.job.startedAt : formatDateTime(primaryTask.createdAt) ?? primaryTask.createdAt} />
+                    <MetaRow label="结束时间" value={primaryTask.job?.endedAt ? formatDateTime(primaryTask.job.endedAt) ?? primaryTask.job.endedAt : '暂无'} />
+                    <MetaRow label="当前阶段" value={primaryTask.job ? formatJobPhase(primaryTask.job.phase) : '等待开始'} />
+                    <MetaRow label="进度" value={primaryTask.job ? formatJobProgress(primaryTask.job) : '0/0'} />
+                    <MetaRow label="成功 / 失败" value={primaryTask.job ? `${primaryTask.job.successful}/${primaryTask.job.failed}` : '0/0'} />
+                    <MetaRow label="最近错误" value={findLatestError(primaryTask.job)} />
+                  </dl>
+                  <div className="task-summary__actions">
+                    <button className="button button--ghost" onClick={() => void handleCancelTask(primaryTask)} disabled={stoppingJobIds.includes(primaryTask.jobId) || !isTaskActive(primaryTask)}>
+                      {stoppingJobIds.includes(primaryTask.jobId) ? '正在停止...' : '停止抓取'}
+                    </button>
+                    <button className="button button--ghost" onClick={() => void handleRetryTask(primaryTask)} disabled={!primaryTask.job || !['failed', 'cancelled'].includes(primaryTask.job.status)}>
+                      手动重试
+                    </button>
+                    <button className="button button--ghost" onClick={() => void handleOpenPageMode(primaryTask.groupId)} disabled={pageModeGroupIds.includes(primaryTask.groupId)}>
+                      {pageModeGroupIds.includes(primaryTask.groupId) ? '正在打开...' : '页面兜底'}
+                    </button>
+                  </div>
+                </article>
+            ) : null}
 
-              <section className="task-block">
-                <h3>最近错误</h3>
-                <p className={latestError === '暂无错误' ? 'task-muted' : 'task-error'}>{latestError}</p>
-              </section>
-            </>
-          ) : (
-            <EmptyState title="暂无任务" description="点击任意星球的“抓取”或“更新”后，这里会显示所有并发任务的状态。" />
-          )}
-        </section>
+            {groupTasks.length > 0 ? (
+                <div className="task-list">
+                  <div className="task-list__header">
+                    <span>{`第 ${pagedTasks.page} / ${pagedTasks.totalPages} 页`}</span>
+                    {pagedTasks.totalPages > 1 ? (
+                      <div className="task-list__pagination">
+                        <button className="button button--ghost" onClick={() => setTaskPage((current) => Math.max(1, current - 1))} disabled={pagedTasks.page <= 1}>上一页</button>
+                        <button className="button button--ghost" onClick={() => setTaskPage((current) => Math.min(pagedTasks.totalPages, current + 1))} disabled={pagedTasks.page >= pagedTasks.totalPages}>下一页</button>
+                      </div>
+                    ) : null}
+                  </div>
+                  <div className="task-list__body">
+                    {pagedTasks.items.length === 0 ? (
+                      <div className="empty-state empty-state--compact">
+                        <strong>暂无其他任务</strong>
+                        <p>开始抓取后，这里会显示已完成、已停止或等待中的其他任务。</p>
+                      </div>
+                    ) : (
+                      pagedTasks.items.map((task) => {
+                        const job = task.job
+                        const isStopping = stoppingJobIds.includes(task.jobId)
+                        const isActive = isTaskActive(task)
+                        const isPageModeOpening = pageModeGroupIds.includes(task.groupId)
+
+                        return (
+                          <article key={task.jobId} className="task-row">
+                            <div className="task-row__main">
+                              <div className="task-row__title">
+                                <strong>{task.groupName}</strong>
+                                <span>星球 ID：{task.groupId}</span>
+                              </div>
+                              <div className="task-row__meta">
+                                <span>任务编号：{task.jobId}</span>
+                                <span>状态：{job ? formatJobStatus(job.status) : '等待开始'}</span>
+                                <span>阶段：{job ? formatJobPhase(job.phase) : '等待开始'}</span>
+                                <span>进度：{job ? formatJobProgress(job) : '0/0'}</span>
+                              </div>
+                            </div>
+                            <div className="task-row__actions">
+                              <button className="button button--ghost" onClick={() => void handleCancelTask(task)} disabled={isStopping || !isActive}>{isStopping ? '正在停止...' : '停止抓取'}</button>
+                              <button className="button button--ghost" onClick={() => void handleRetryTask(task)} disabled={!job || !['failed', 'cancelled'].includes(job.status)}>手动重试</button>
+                              <button className="button button--ghost" onClick={() => void handleOpenPageMode(task.groupId)} disabled={isPageModeOpening}>{isPageModeOpening ? '正在打开...' : '页面兜底'}</button>
+                            </div>
+                          </article>
+                        )
+                      })
+                    )}
+                  </div>
+                </div>
+            ) : (
+              <div className="empty-state">
+                <strong>暂无任务</strong>
+                <p>点击任意星球的“抓取”“更新”，这里会显示任务进度和最近结果。</p>
+              </div>
+            )}
+          </div>
+        </aside>
       </main>
-
-      {errorMessage ? <div className="toast">{errorMessage}</div> : null}
     </div>
   )
 }
 
-function StatusPill(props: { label: string; value: string; tone: 'good' | 'warn' | 'neutral' }) {
-  return (
-    <div className={`pill pill--${props.tone}`}>
-      <span>{props.label}</span>
-      <strong>{props.value}</strong>
-    </div>
-  )
+function flattenGroupCards(response: GroupStatusResponse): GroupStatusCard[] {
+  return [
+    ...response.joined.map((card) => ({ ...card, membership: 'joined' as const })),
+    ...response.managed.map((card) => ({ ...card, membership: 'managed' as const })),
+  ]
 }
 
-function InfoChip(props: { label: string; value: string; tone: 'good' | 'warn' | 'neutral' }) {
+function compareGroupCards(left: GroupStatusCard, right: GroupStatusCard, sort: GroupSort): number {
+  if (sort === 'name') {
+    return left.name.localeCompare(right.name, 'zh-CN')
+  }
+
+  if (sort === 'recentExport') {
+    return compareDateTime(right.exportedAt, left.exportedAt) || left.name.localeCompare(right.name, 'zh-CN')
+  }
+
+  return compareStatePriority(left.state, right.state) || compareDateTime(right.exportedAt, left.exportedAt) || left.name.localeCompare(right.name, 'zh-CN')
+}
+
+function compareStatePriority(left: GroupStatusCard['state'], right: GroupStatusCard['state']): number {
+  const priority: Record<GroupStatusCard['state'], number> = {
+    未下载: 0,
+    可更新: 1,
+    已下载: 2,
+    已最新: 3,
+  }
+  return priority[left] - priority[right]
+}
+
+function compareDateTime(left?: string, right?: string): number {
+  const leftValue = left ? Date.parse(left) : Number.NEGATIVE_INFINITY
+  const rightValue = right ? Date.parse(right) : Number.NEGATIVE_INFINITY
+  return leftValue - rightValue
+}
+
+function resolveErrorMessage(error: unknown, fallback: string): string {
+  if (error instanceof Error && error.message) {
+    return error.message
+  }
+
+  return fallback
+}
+
+function formatRecentSyncTime(authStatus: AuthStatusResponse | null, groupCardsUpdatedAt: string | null, latestSnapshot: JobSnapshot | null): string {
+  return formatDateTime(latestSnapshot?.endedAt) ?? formatDateTime(groupCardsUpdatedAt) ?? formatDateTime(authStatus?.updatedAt) ?? '暂无'
+}
+
+function formatDateTime(value?: string | null): string | null {
+  if (!value) {
+    return null
+  }
+
+  const date = new Date(value)
+  if (Number.isNaN(date.getTime())) {
+    return value
+  }
+
+  return new Intl.DateTimeFormat('zh-CN', {
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }).format(date)
+}
+
+function formatCount(value: number): string {
+  return value > 99999 ? '99999+' : `${value}`
+}
+
+function formatJobProgress(job: JobSnapshot): string {
+  if (job.phase === 'fetching-topics' && job.total === 0) {
+    const pages = job.discoveredPages ?? 0
+    const topics = job.discoveredTopics ?? 0
+    if (pages > 0 || topics > 0) {
+      return `已扫描 ${pages} 页，已发现 ${topics} 篇`
+    }
+  }
+
+  return `${job.completed}/${job.total}`
+}
+
+function formatJobStatus(status: JobSnapshot['status']): string {
+  switch (status) {
+    case 'success':
+      return '已完成'
+    case 'failed':
+      return '已失败'
+    case 'cancelled':
+      return '已停止'
+    case 'running':
+      return '进行中'
+    case 'queued':
+      return '等待开始'
+    default:
+      return '处理中'
+  }
+}
+
+function getJobTone(status: JobSnapshot['status']): 'good' | 'warn' | 'danger' | 'neutral' {
+  switch (status) {
+    case 'success':
+      return 'good'
+    case 'failed':
+      return 'danger'
+    case 'cancelled':
+      return 'warn'
+    default:
+      return 'neutral'
+  }
+}
+
+function findLatestError(job: JobSnapshot | null): string {
+  if (!job) {
+    return '暂无'
+  }
+
+  if (job.error) {
+    return job.error
+  }
+
+  const failedResult = [...job.results].reverse().find((result) => result.reason)
+  return failedResult?.reason ?? '暂无错误'
+}
+
+function isTaskActive(task: GroupTaskItem): boolean {
+  return !task.job || ['queued', 'running'].includes(task.job.status)
+}
+
+function InfoChip(props: { label: string; value: string; tone: 'good' | 'warn' | 'danger' | 'neutral' }) {
   return (
     <div className={`info-chip info-chip--${props.tone}`}>
       <span>{props.label}</span>
@@ -858,208 +1022,6 @@ function MetaRow(props: { label: string; value: string }) {
       <strong>{props.value}</strong>
     </div>
   )
-}
-
-function StatCard(props: { label: string; value: string }) {
-  return (
-    <div className="stat-card">
-      <span>{props.label}</span>
-      <strong>{props.value}</strong>
-    </div>
-  )
-}
-
-function EmptyState(props: { title: string; description: string; compact?: boolean }) {
-  return (
-    <div className={`empty-state ${props.compact ? 'empty-state--compact' : ''}`}>
-      <strong>{props.title}</strong>
-      <p>{props.description}</p>
-    </div>
-  )
-}
-
-function compareGroupCards(left: GroupStatusCard, right: GroupStatusCard, sort: GroupSort): number {
-  if (sort === 'name') {
-    return left.name.localeCompare(right.name, 'zh-Hans-CN')
-  }
-
-  if (sort === 'recentExport') {
-    const rightTime = toSortTime(right.exportedAt ?? right.localLatestTime)
-    const leftTime = toSortTime(left.exportedAt ?? left.localLatestTime)
-    if (rightTime !== leftTime) {
-      return rightTime - leftTime
-    }
-
-    return left.name.localeCompare(right.name, 'zh-Hans-CN')
-  }
-
-  const leftPriority = getStatePriority(resolveGroupState(left))
-  const rightPriority = getStatePriority(resolveGroupState(right))
-  if (leftPriority !== rightPriority) {
-    return leftPriority - rightPriority
-  }
-
-  return left.name.localeCompare(right.name, 'zh-Hans-CN')
-}
-
-function flattenGroupCards(response: GroupStatusResponse): GroupStatusCard[] {
-  return [...response.joined, ...response.managed]
-}
-
-function toSortTime(value?: string): number {
-  if (!value) {
-    return 0
-  }
-
-  const date = new Date(value)
-  return Number.isNaN(date.getTime()) ? 0 : date.getTime()
-}
-
-function resolveGroupState(card: GroupStatusCard): string {
-  if (['未下载', '已下载', '可更新', '已最新'].includes(card.state)) {
-    return card.state
-  }
-
-  if (!card.exportedAt && !card.localLatestTime && (card.localTopicCount ?? 0) === 0) {
-    return '未下载'
-  }
-
-  if (typeof card.remoteTopicCount === 'number' && card.remoteTopicCount > card.localTopicCount) {
-    return '可更新'
-  }
-
-  if (card.exportedAt || card.localLatestTime || (card.localTopicCount ?? 0) > 0) {
-    return '已下载'
-  }
-
-  return '未下载'
-}
-
-function getStateTone(state: string): 'good' | 'warn' | 'neutral' {
-  if (state === '已最新' || state === '已下载') {
-    return 'good'
-  }
-
-  if (state === '可更新' || state === '未下载') {
-    return 'warn'
-  }
-
-  return 'neutral'
-}
-
-function getStatePriority(state: string): number {
-  if (state === '可更新') {
-    return 0
-  }
-
-  if (state === '未下载') {
-    return 1
-  }
-
-  if (state === '已下载') {
-    return 2
-  }
-
-  return 3
-}
-
-function formatCount(value: number | undefined, unknownWhenMissing = false): string {
-  if (typeof value !== 'number' || Number.isNaN(value)) {
-    return unknownWhenMissing ? '未知' : '0'
-  }
-
-  return `${value}`
-}
-
-function formatDateTime(value?: string): string {
-  if (!value) {
-    return '暂无'
-  }
-
-  const date = new Date(value)
-  if (Number.isNaN(date.getTime())) {
-    return '暂无'
-  }
-
-  return new Intl.DateTimeFormat('zh-CN', {
-    dateStyle: 'medium',
-    timeStyle: 'short',
-  }).format(date)
-}
-
-function formatRecentSyncTime(authStatus: AuthStatusResponse | null, groupUpdatedAt: string | null, job: JobSnapshot | null | undefined): string {
-  const times = [authStatus?.updatedAt, groupUpdatedAt, job?.endedAt, job?.startedAt].filter((value): value is string => Boolean(value))
-  if (times.length === 0) {
-    return '暂无'
-  }
-
-  const latest = times
-    .map((value) => new Date(value))
-    .filter((date) => !Number.isNaN(date.getTime()))
-    .sort((left, right) => right.getTime() - left.getTime())[0]
-
-  return latest ? formatDateTime(latest.toISOString()) : '暂无'
-}
-
-function formatJobStatus(status: JobSnapshot['status'], phase?: JobSnapshot['phase']): string {
-  if (status === 'queued') {
-    return phase === 'waiting-slot' ? '等待并发槽位' : '排队中'
-  }
-
-  if (status === 'running') {
-    return formatJobPhase(phase ?? 'downloading')
-  }
-
-  if (status === 'cancelled') {
-    return '已停止'
-  }
-
-  if (status === 'success') {
-    return '已完成'
-  }
-
-  return '已失败'
-}
-
-function getJobTone(status: JobSnapshot['status']): 'good' | 'warn' | 'neutral' {
-  if (status === 'success') {
-    return 'good'
-  }
-
-  if (status === 'failed') {
-    return 'warn'
-  }
-
-  return 'neutral'
-}
-
-function findLatestFailedReason(results: JobSnapshot['results']): string | null {
-  const failed = [...results].reverse().find((result) => result.status === 'failed')
-  return failed?.reason ?? null
-}
-
-function resolveErrorMessage(error: unknown, fallback: string): string {
-  if (error instanceof ApiError) {
-    return error.message || fallback
-  }
-
-  if (error instanceof Error) {
-    return error.message
-  }
-
-  return fallback
-}
-
-function isNotFound(error: unknown): error is ApiError {
-  return error instanceof ApiError && error.status === 404
-}
-
-function isTrackedTaskGroup(tasks: GroupTaskItem[], groupId: string): boolean {
-  return tasks.some((task) => task.groupId === groupId && (!task.job || ['queued', 'running'].includes(task.job.status)))
-}
-
-function getActiveTaskForGroup(tasks: GroupTaskItem[], groupId: string): GroupTaskItem | undefined {
-  return tasks.find((task) => task.groupId === groupId && (!task.job || ['queued', 'running'].includes(task.job.status)))
 }
 
 export default App

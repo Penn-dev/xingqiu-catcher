@@ -235,12 +235,13 @@ export function createApp(config: RuntimeConfig = readConfig(), options: CreateA
       const payload = bodySchema.parse(request.body)
       const mode = resolveSyncMode(payload.mode, payload.since)
       const jobId = await jobRunner.startDeferred(
-        ({ setPhase, isCancelled }) =>
+        ({ setPhase, setDiscoveryProgress, isCancelled }) =>
           groupSyncService.fetchAllTopics(params.groupId, {
             mode,
             since: payload.since,
             isCancelled,
             onPhaseChange: setPhase,
+            onDiscoveryProgress: setDiscoveryProgress,
           }),
         {
         groupIdOverride: params.groupId,
@@ -263,6 +264,20 @@ export function createApp(config: RuntimeConfig = readConfig(), options: CreateA
     }
 
     response.json(serializeJobSnapshot(snapshot))
+  })
+
+  app.post(AUTOMATION_CONSOLE_API.jobsCancel, (request, response) => {
+    const bodySchema = z.object({
+      jobIds: z.array(z.string().min(1)).max(200),
+    })
+
+    const payload = bodySchema.parse(request.body)
+    const snapshots = payload.jobIds
+      .map((jobId) => jobRunner.cancel(jobId))
+      .filter((snapshot): snapshot is NonNullable<typeof snapshot> => Boolean(snapshot))
+      .map(serializeJobSnapshot)
+
+    response.json(snapshots)
   })
 
   app.post(AUTOMATION_CONSOLE_API.groupPageModePattern, async (request, response, next) => {
@@ -313,6 +328,20 @@ export function createApp(config: RuntimeConfig = readConfig(), options: CreateA
     }
 
     response.json(serializeJobSnapshot(snapshot))
+  })
+
+  app.post(AUTOMATION_CONSOLE_API.jobsStatus, (request, response) => {
+    const bodySchema = z.object({
+      jobIds: z.array(z.string().min(1)).max(200),
+    })
+
+    const payload = bodySchema.parse(request.body)
+    const snapshots = payload.jobIds
+      .map((jobId) => jobRunner.get(jobId))
+      .filter((snapshot): snapshot is NonNullable<typeof snapshot> => Boolean(snapshot))
+      .map(serializeJobSnapshot)
+
+    response.json(snapshots)
   })
 
   app.post(AUTOMATION_CONSOLE_API.openOutput, asyncHandler(async (_request, response) => {

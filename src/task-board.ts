@@ -21,7 +21,7 @@ export function mergeGroupTaskSnapshot(tasks: GroupTaskItem[], jobId: string, sn
       task.jobId === jobId
         ? {
             ...task,
-            job: snapshot,
+            job: pickNewerSnapshot(task.job, snapshot),
           }
         : task,
     ),
@@ -37,7 +37,7 @@ export function countRunningTasks(tasks: GroupTaskItem[]): number {
 }
 
 export function countFinishedTasks(tasks: GroupTaskItem[]): number {
-  return tasks.filter((task) => Boolean(task.job) && !ACTIVE_JOB_STATUSES.includes(task.job!.status)).length
+  return tasks.filter((task) => task.job?.status === 'success').length
 }
 
 export function getPollableJobIds(tasks: GroupTaskItem[]): string[] {
@@ -48,6 +48,30 @@ export function getPollableJobIds(tasks: GroupTaskItem[]): string[] {
 
 export function getStoppableTasks(tasks: GroupTaskItem[]): GroupTaskItem[] {
   return sortTasks(tasks).filter((task) => !task.job || ACTIVE_JOB_STATUSES.includes(task.job.status))
+}
+
+export function paginateTasks(tasks: GroupTaskItem[], page: number, pageSize: number) {
+  const sorted = sortTasks(tasks)
+  const normalizedPageSize = Math.max(1, pageSize)
+  const totalPages = Math.max(1, Math.ceil(sorted.length / normalizedPageSize))
+  const safePage = Math.min(Math.max(page, 1), totalPages)
+  const startIndex = (safePage - 1) * normalizedPageSize
+
+  return {
+    page: safePage,
+    pageSize: normalizedPageSize,
+    total: sorted.length,
+    totalPages,
+    items: sorted.slice(startIndex, startIndex + normalizedPageSize),
+  }
+}
+
+export function getPrimaryTask(tasks: GroupTaskItem[]): GroupTaskItem | null {
+  return sortTasks(tasks).find((task) => !task.job || ACTIVE_JOB_STATUSES.includes(task.job.status)) ?? null
+}
+
+export function getSecondaryTasks(tasks: GroupTaskItem[], primaryJobId?: string): GroupTaskItem[] {
+  return sortTasks(tasks).filter((task) => task.jobId !== primaryJobId)
 }
 
 function sortTasks(tasks: GroupTaskItem[]): GroupTaskItem[] {
@@ -63,4 +87,26 @@ function sortTasks(tasks: GroupTaskItem[]): GroupTaskItem[] {
     const leftTime = Date.parse(left.createdAt)
     return rightTime - leftTime
   })
+}
+
+function pickNewerSnapshot(current: JobSnapshot | null, incoming: JobSnapshot): JobSnapshot {
+  if (!current) {
+    return incoming
+  }
+
+  if (isTerminalStatus(current.status) && !isTerminalStatus(incoming.status)) {
+    return current
+  }
+
+  if (isTerminalStatus(current.status) && isTerminalStatus(incoming.status)) {
+    const currentEndedAt = current.endedAt ? Date.parse(current.endedAt) : Number.NEGATIVE_INFINITY
+    const incomingEndedAt = incoming.endedAt ? Date.parse(incoming.endedAt) : Number.NEGATIVE_INFINITY
+    return incomingEndedAt >= currentEndedAt ? incoming : current
+  }
+
+  return incoming
+}
+
+function isTerminalStatus(status: JobSnapshot['status']) {
+  return status === 'success' || status === 'failed' || status === 'cancelled'
 }

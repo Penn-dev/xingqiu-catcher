@@ -858,6 +858,64 @@ describe('createApp integration', () => {
     expect(response.status).toBe(204)
     expect(openGroupPage).toHaveBeenCalledWith('48884222841448')
   })
+
+  it('returns multiple job snapshots from the batch status endpoint', async () => {
+    const app = createApp(buildConfig(tempDir))
+
+    const first = await request(app).post('/api/download').send({
+      topics: [{ topicId: 'topic-1', prefetchedTopic: { topic_id: 'topic-1', talk: { text: 'A', owner: { name: 'A' } } } }],
+    })
+    const second = await request(app).post('/api/download').send({
+      topics: [{ topicId: 'topic-2', prefetchedTopic: { topic_id: 'topic-2', talk: { text: 'B', owner: { name: 'B' } } } }],
+    })
+
+    const response = await request(app).post('/api/jobs/status').send({
+      jobIds: [first.body.jobId as string, second.body.jobId as string],
+    })
+
+    expect(response.status).toBe(200)
+    expect(response.body).toHaveLength(2)
+    expect(response.body.map((snapshot: { jobId: string }) => snapshot.jobId).sort()).toEqual(
+      [first.body.jobId as string, second.body.jobId as string].sort(),
+    )
+
+    for (const jobId of [first.body.jobId as string, second.body.jobId as string]) {
+      let status = await request(app).get(`/api/jobs/${jobId}`)
+      for (let attempt = 0; attempt < 60 && ['queued', 'running'].includes(status.body.status); attempt += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 20))
+        status = await request(app).get(`/api/jobs/${jobId}`)
+      }
+
+      expect(status.body.status).toBe('success')
+    }
+  })
+
+  it('can cancel multiple jobs in a single request', async () => {
+    let releaseTopics: (() => void) | undefined
+
+    const groupSyncService = {
+      fetchAllTopics: vi.fn(
+        () =>
+          new Promise<ImportedTopic[]>((resolve) => {
+            releaseTopics = () => resolve([{ topicId: 'late-topic' }])
+          }),
+      ),
+    }
+
+    const app = createApp(buildConfig(tempDir), { groupSyncService: groupSyncService as never })
+    const first = await request(app).post('/api/groups/42/sync').send({ groupName: 'A' })
+    const second = await request(app).post('/api/groups/43/sync').send({ groupName: 'B' })
+
+    const cancelResponse = await request(app).post('/api/jobs/cancel').send({
+      jobIds: [first.body.jobId as string, second.body.jobId as string],
+    })
+
+    expect(cancelResponse.status).toBe(200)
+    expect(cancelResponse.body).toHaveLength(2)
+    expect(cancelResponse.body.every((snapshot: { phase: string }) => snapshot.phase === 'cancelled')).toBe(true)
+
+    releaseTopics?.()
+  })
 })
 
 function buildConfig(outputDir: string): RuntimeConfig {

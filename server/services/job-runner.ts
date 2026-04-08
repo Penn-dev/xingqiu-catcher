@@ -35,6 +35,7 @@ type OutputTargets = {
 type TopicLoaderControls = {
   jobId: string
   setPhase: (phase: JobPhase) => void
+  setDiscoveryProgress: (progress: { pages: number; topics: number }) => void
   isCancelled: () => boolean
   throwIfCancelled: () => void
 }
@@ -175,6 +176,7 @@ export function createJobRunner(
     const controls: TopicLoaderControls = {
       jobId,
       setPhase: (phase) => setPhase(jobId, phase),
+      setDiscoveryProgress: (progress) => setDiscoveryProgress(jobId, progress),
       isCancelled: () => isCancelled(jobId),
       throwIfCancelled: () => throwIfCancelled(jobId),
     }
@@ -333,6 +335,16 @@ export function createJobRunner(
     }
 
     snapshot.phase = phase
+  }
+
+  function setDiscoveryProgress(jobId: string, progress: { pages: number; topics: number }) {
+    const snapshot = jobs.get(jobId)
+    if (!snapshot || isFinishedStatus(snapshot.status)) {
+      return
+    }
+
+    snapshot.discoveredPages = Math.max(0, Math.trunc(progress.pages))
+    snapshot.discoveredTopics = Math.max(0, Math.trunc(progress.topics))
   }
 
   function isCancelled(jobId: string) {

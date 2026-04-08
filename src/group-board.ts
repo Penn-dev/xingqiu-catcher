@@ -1,7 +1,7 @@
-﻿import type { GroupStatusCard } from '../shared/contracts.js'
+import type { GroupStatusCard } from '../shared/contracts.js'
 import type { GroupTaskItem } from './task-board.js'
 
-export type GroupBatchMode = 'updatable' | 'visible'
+export type GroupBatchMode = 'pending' | 'updatable' | 'visible'
 
 export function getBatchSyncTargets(
   cards: GroupStatusCard[],
@@ -25,7 +25,11 @@ export function getBatchSyncTargets(
       return true
     }
 
-    return card.state === '未下载' || card.state === '可更新'
+    if (mode === 'pending') {
+      return card.state === '未下载'
+    }
+
+    return card.state === '可更新'
   })
 }
 

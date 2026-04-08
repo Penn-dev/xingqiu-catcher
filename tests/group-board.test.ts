@@ -1,22 +1,23 @@
-﻿import { describe, expect, it } from 'vitest'
+import { describe, expect, it } from 'vitest'
 
 import type { GroupStatusCard } from '../shared/contracts.js'
 import { countGroupsByState, getBatchSyncTargets } from '../src/group-board.js'
 import type { GroupTaskItem } from '../src/task-board.js'
 
 describe('group board helpers', () => {
-  it('returns only not-downloaded and updatable cards in updatable mode', () => {
-    const cards = [
-      buildCard('1', '未下载'),
-      buildCard('2', '可更新'),
-      buildCard('3', '已下载'),
-      buildCard('4', '已最新'),
-    ]
+  it('只在未下载模式下返回未下载星球', () => {
+    const cards = [buildCard('1', '未下载'), buildCard('2', '可更新'), buildCard('3', '已最新')]
 
-    expect(getBatchSyncTargets(cards, [], [], 'updatable').map((card) => card.groupId)).toEqual(['1', '2'])
+    expect(getBatchSyncTargets(cards, [], [], 'pending').map((card) => card.groupId)).toEqual(['1'])
   })
 
-  it('skips groups already syncing or still running', () => {
+  it('只在可更新模式下返回可更新星球', () => {
+    const cards = [buildCard('1', '未下载'), buildCard('2', '可更新'), buildCard('3', '已最新')]
+
+    expect(getBatchSyncTargets(cards, [], [], 'updatable').map((card) => card.groupId)).toEqual(['2'])
+  })
+
+  it('会跳过正在同步或仍在运行中的星球', () => {
     const cards = [buildCard('1', '未下载'), buildCard('2', '可更新'), buildCard('3', '可更新')]
     const tasks: GroupTaskItem[] = [
       {
@@ -42,7 +43,7 @@ describe('group board helpers', () => {
     expect(getBatchSyncTargets(cards, tasks, ['3'], 'visible').map((card) => card.groupId)).toEqual(['1'])
   })
 
-  it('counts groups by local state for summary chips', () => {
+  it('按本地状态统计星球数量', () => {
     const summary = countGroupsByState([
       buildCard('1', '未下载'),
       buildCard('2', '可更新'),

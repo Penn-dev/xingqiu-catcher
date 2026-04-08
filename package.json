@@ -5,9 +5,11 @@
   "description": "Tencent ZSXQ topic downloader with a local web UI",
   "type": "module",
   "scripts": {
+    "predev": "powershell -ExecutionPolicy Bypass -File scripts/cleanup-dev.ps1",
     "dev": "concurrently \"npm:dev:server\" \"npm:dev:client\"",
     "dev:client": "vite",
-    "dev:server": "tsx watch server/main.ts",
+    "dev:server": "tsx server/main.ts",
+    "dev:server:watch": "tsx watch --exclude output --exclude dist --exclude coverage --exclude .local server/main.ts",
     "build": "npm run build:server && npm run build:client",
     "build:client": "vite build",
     "build:server": "tsc -p tsconfig.server.json",

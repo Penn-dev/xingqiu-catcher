@@ -319,6 +319,59 @@ describe('job runner', () => {
     throw new Error('deferred job did not finish in time')
   })
 
+  it('exposes deferred topic discovery progress before downloading starts', async () => {
+    const config: RuntimeConfig = {
+      port: 8787,
+      outputDir: tempDir,
+      zsxq: {
+        accessToken: 'token',
+        sessionId: 'session',
+        groupId: '456',
+        groupName: 'Discovery Progress Group',
+        apiBaseUrl: 'https://api.zsxq.com/v2',
+        requestDelayMs: 0,
+        concurrency: 1,
+      },
+    }
+
+    let releaseTopics: ((topics: ImportedTopic[]) => void) | undefined
+    const runner = createJobRunner(
+      config,
+      async () => {
+        throw new Error('should not fetch topic detail')
+      },
+      async () => '',
+    )
+
+    const jobId = await runner.startDeferred(
+      ({ setDiscoveryProgress }) =>
+        new Promise<ImportedTopic[]>((resolve) => {
+          setDiscoveryProgress({ pages: 25, topics: 476 })
+          releaseTopics = resolve
+        }),
+    )
+
+    const loadingSnapshot = runner.get(jobId)
+    expect(loadingSnapshot?.phase).toBe('checking-local')
+    expect(loadingSnapshot?.discoveredPages).toBe(25)
+    expect(loadingSnapshot?.discoveredTopics).toBe(476)
+    expect(loadingSnapshot?.total).toBe(0)
+
+    releaseTopics!([])
+
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+      const snapshot = runner.get(jobId)
+      if (snapshot && !['queued', 'running'].includes(snapshot.status)) {
+        expect(snapshot.status).toBe('success')
+        return
+      }
+
+      await new Promise((resolve) => setTimeout(resolve, 10))
+    }
+
+    throw new Error('deferred job did not finish in time')
+  })
+
   it('can cancel a deferred job before topic loading completes', async () => {
     const config: RuntimeConfig = {
       port: 8787,

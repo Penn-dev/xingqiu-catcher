@@ -1,17 +1,35 @@
 import { AUTOMATION_CONSOLE_API } from '../shared/contracts.js'
 import type {
+  AppSettings,
   AuthSessionResponse,
   AuthStatusResponse,
-  AppSettings,
   GroupDiscoveryResponse,
   GroupStatusCard,
   GroupStatusResponse,
-  GroupSyncResponse,
   GroupSyncMode,
+  GroupSyncResponse,
   ImportTopicsResponse,
   JobSnapshot,
   StartDownloadResponse,
 } from '../shared/contracts.js'
+
+const browserLocation = (() => {
+  if (typeof globalThis !== 'object' || !('location' in globalThis)) {
+    return null
+  }
+
+  const locationLike = (globalThis as { location?: { hostname?: string; protocol?: string } }).location
+  if (!locationLike?.hostname) {
+    return null
+  }
+
+  return locationLike
+})()
+
+const DIRECT_BACKEND_ORIGIN =
+  browserLocation && (browserLocation.hostname === 'localhost' || browserLocation.hostname === '127.0.0.1')
+    ? `${typeof browserLocation.protocol === 'string' ? browserLocation.protocol : 'http:'}//${browserLocation.hostname}:8787`
+    : ''
 
 export class ApiError extends Error {
   status: number
@@ -26,7 +44,12 @@ export class ApiError extends Error {
 }
 
 async function requestJson<T>(input: string | URL | Request, init?: RequestInit): Promise<T> {
-  const response = await fetch(input, {
+  const finalInput =
+    typeof input === 'string' && input.startsWith('/api/') && DIRECT_BACKEND_ORIGIN
+      ? `${DIRECT_BACKEND_ORIGIN}${input}`
+      : input
+
+  const response = await fetch(finalInput, {
     headers: {
       'Content-Type': 'application/json',
       ...init?.headers,
@@ -70,7 +93,6 @@ export async function fetchGroupCards(): Promise<GroupStatusResponse> {
       const legacy = await requestJson<GroupDiscoveryResponse>(AUTOMATION_CONSOLE_API.groups)
       return normalizeLegacyGroupResponse(legacy)
     }
-
     throw error
   }
 }
@@ -107,12 +129,7 @@ export function syncGroup(
 ): Promise<GroupSyncResponse> {
   return requestJson<GroupSyncResponse>(AUTOMATION_CONSOLE_API.groupSync(groupId), {
     method: 'POST',
-    body: JSON.stringify({
-      groupName: payload.groupName,
-      groupDescription: payload.groupDescription,
-      mode: payload.mode,
-      since: payload.since,
-    }),
+    body: JSON.stringify(payload),
   })
 }
 
@@ -120,6 +137,13 @@ export function cancelJob(jobId: string): Promise<JobSnapshot> {
   return requestJson<JobSnapshot>(AUTOMATION_CONSOLE_API.jobCancel(jobId), {
     method: 'POST',
     body: JSON.stringify({}),
+  })
+}
+
+export function cancelJobs(jobIds: string[]): Promise<JobSnapshot[]> {
+  return requestJson<JobSnapshot[]>(AUTOMATION_CONSOLE_API.jobsCancel, {
+    method: 'POST',
+    body: JSON.stringify({ jobIds }),
   })
 }
 
@@ -146,6 +170,13 @@ export function startDownload(topics: ImportTopicsResponse['topics']): Promise<S
 
 export function fetchJob(jobId: string): Promise<JobSnapshot> {
   return requestJson<JobSnapshot>(AUTOMATION_CONSOLE_API.job(jobId))
+}
+
+export function fetchJobs(jobIds: string[]): Promise<JobSnapshot[]> {
+  return requestJson<JobSnapshot[]>(AUTOMATION_CONSOLE_API.jobsStatus, {
+    method: 'POST',
+    body: JSON.stringify({ jobIds }),
+  })
 }
 
 export function openOutputDirectory(): Promise<void> {

@@ -1,6 +1,6 @@
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest'
 
-import { fetchAppSettings, fetchGroupCards, openFileTarget, saveAppSettings, syncGroup } from '../src/api.js'
+import { cancelJobs, fetchAppSettings, fetchGroupCards, fetchJobs, openFileTarget, saveAppSettings, syncGroup } from '../src/api.js'
 
 describe('api client', () => {
   const originalFetch = global.fetch
@@ -26,6 +26,24 @@ describe('api client', () => {
     await fetchGroupCards()
 
     expect(fetchMock).toHaveBeenCalledWith('/api/groups/status', expect.any(Object))
+  })
+
+  it('prefers the direct backend origin on localhost pages', async () => {
+    vi.resetModules()
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(JSON.stringify({ joined: [], managed: [] }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    })))
+    vi.stubGlobal('location', {
+      hostname: 'localhost',
+      protocol: 'http:',
+    })
+
+    const { fetchGroupCards: fetchLocalGroupCards } = await import('../src/api.js')
+
+    await fetchLocalGroupCards()
+
+    expect(fetch).toHaveBeenCalledWith('http://localhost:8787/api/groups/status', expect.any(Object))
   })
 
   it('loads application settings from the console endpoint', async () => {
@@ -110,6 +128,46 @@ describe('api client', () => {
           groupName: '测试星球',
           groupDescription: '测试简介',
         }),
+      }),
+    )
+  })
+
+  it('loads multiple job snapshots through the batch status endpoint', async () => {
+    const fetchMock = vi.mocked(fetch)
+    fetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify([{ jobId: 'job-1', status: 'running' }]), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    )
+
+    await fetchJobs(['job-1'])
+
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/api/jobs/status',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({ jobIds: ['job-1'] }),
+      }),
+    )
+  })
+
+  it('cancels multiple jobs through the batch cancel endpoint', async () => {
+    const fetchMock = vi.mocked(fetch)
+    fetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify([{ jobId: 'job-1', status: 'cancelled' }]), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    )
+
+    await cancelJobs(['job-1', 'job-2'])
+
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/api/jobs/cancel',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({ jobIds: ['job-1', 'job-2'] }),
       }),
     )
   })
