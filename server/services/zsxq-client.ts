@@ -80,7 +80,7 @@ export function createZsxqClient(config: RuntimeConfig, fetchImpl: FetchLike = f
   }
 
   async function fetchTopicsFromListUrl(listUrl: string): Promise<ImportedTopic[]> {
-    const attempts = buildAuthVariants(config)
+    const attempts = expandAuthVariants(buildAuthVariants(config), 4)
     let lastError: ZsxqClientError | undefined
 
     for (const attempt of attempts) {
@@ -106,6 +106,12 @@ export function createZsxqClient(config: RuntimeConfig, fetchImpl: FetchLike = f
         }
 
         const payload = await safeJson(response)
+        if (isRetriableTopicListPayload(payload)) {
+          lastError = new ZsxqClientError('ZSXQ returned a transient internal error while loading topic list.', response.status, payload)
+          await wait(Math.max(config.zsxq.requestDelayMs * 2, 300))
+          continue
+        }
+
         const topics = extractTopics(payload)
         if (!topics) {
           throw new ZsxqClientError(
@@ -286,6 +292,27 @@ export function createZsxqClient(config: RuntimeConfig, fetchImpl: FetchLike = f
   }
 }
 
+function expandAuthVariants(variants: AuthVariant[], extraRetries: number): AuthVariant[] {
+  if (variants.length === 0 || extraRetries <= 0) {
+    return variants
+  }
+
+  const expanded = [...variants]
+  const fallback = variants.at(-1)
+  if (!fallback) {
+    return expanded
+  }
+
+  for (let index = 0; index < extraRetries; index += 1) {
+    expanded.push({
+      ...fallback,
+      timestamp: `${Date.now() + index + 1}`,
+    })
+  }
+
+  return expanded
+}
+
 function buildHeaders(config: RuntimeConfig, variant: AuthVariant): Record<string, string> {
   const cookieParts = [`zsxq_access_token=${config.zsxq.accessToken ?? ''}`]
   if (config.zsxq.sessionId) {
@@ -322,6 +349,15 @@ function buildAuthVariants(config: RuntimeConfig): AuthVariant[] {
     { timestamp: seconds, signature: sha1(seconds) },
     { timestamp: millis },
   ]
+}
+
+function isRetriableTopicListPayload(payload: unknown): boolean {
+  if (!payload || typeof payload !== 'object') {
+    return false
+  }
+
+  const record = payload as Record<string, unknown>
+  return record.succeeded === false && Number(record.code) === 1059
 }
 
 function extractTopic(payload: unknown): ZsxqTopic | undefined {

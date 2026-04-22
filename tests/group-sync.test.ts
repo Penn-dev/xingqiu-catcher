@@ -290,4 +290,35 @@ describe('group sync service', () => {
     resolvers.shift()?.()
     await expect(first).resolves.toEqual([{ topicId: 'group-a-topic' }])
   })
+
+  it('supports groups with more than one thousand pages without restarting from page one', async () => {
+    let page = 0
+    const fetchTopicPage = vi.fn<
+      (groupId: string, cursor?: string) => Promise<{
+        topics: ImportedTopic[]
+        nextCursor?: string
+      }>
+    >(async () => {
+      const currentPage = page
+      page += 1
+
+      return {
+        topics: [
+          {
+            topicId: `topic-${currentPage}`,
+            createTimeHint: `2026-04-15T00:${String(currentPage % 60).padStart(2, '0')}:00.000Z`,
+          },
+        ],
+        nextCursor: currentPage >= 1000 ? undefined : `cursor-${currentPage + 1}`,
+      }
+    })
+
+    const service = createGroupSyncService(fetchTopicPage)
+    const topics = await service.fetchAllTopics('group-large')
+
+    expect(fetchTopicPage).toHaveBeenCalledTimes(1001)
+    expect(topics).toHaveLength(1001)
+    expect(topics.at(0)?.topicId).toBe('topic-0')
+    expect(topics.at(-1)?.topicId).toBe('topic-1000')
+  })
 })

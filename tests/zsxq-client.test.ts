@@ -188,6 +188,52 @@ describe('createZsxqClient', () => {
     expect(topics[0]?.topicId).toBe('82811424118528812')
   })
 
+  it('retries transient 1059 errors while loading topic lists', async () => {
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            succeeded: false,
+            code: 1059,
+            info: '',
+            resp_data: {},
+            error: '内部错误',
+          }),
+          {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            resp_data: {
+              topics: [
+                {
+                  topic_uid: '2421112121',
+                  title: '重试成功',
+                  create_time: '2026-04-15T12:00:00.000+0800',
+                },
+              ],
+            },
+          }),
+          {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          },
+        ),
+      )
+
+    const client = createZsxqClient(config, fetchMock)
+    const topics = await client.fetchTopicsFromListUrl('https://api.zsxq.com/v2/groups/group/topics?scope=all&count=20')
+
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(topics).toHaveLength(1)
+    expect(topics[0]?.topicId).toBe('2421112121')
+  })
+
   it('fetches a signed download url for topic file attachments', async () => {
     const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
       new Response(

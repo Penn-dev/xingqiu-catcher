@@ -73,7 +73,7 @@ export function createGroupSyncService(fetchTopicPage: FetchTopicPage, options: 
   }
 
   async function fetchAllTopicsOnce(groupId: string, context: GroupSyncContext): Promise<ImportedTopic[]> {
-    const safetyLimit = 1000
+    const safetyLimit = 5000
     const topics: ImportedTopic[] = []
     const seenTopicIds = new Set<string>()
     const seenCursors = new Set<string>()

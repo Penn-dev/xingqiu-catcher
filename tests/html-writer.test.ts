@@ -192,6 +192,13 @@ describe('html writer', () => {
     expect(html).toContain('99999+')
   })
 
+  it('keeps library home cards readable without squeezing titles into vertical columns', () => {
+    expect(siteStyles).toContain('.group-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(360px, 1fr)); gap: 18px; }')
+    expect(siteStyles).toContain('.group-card__heading { display: flex; flex-direction: column; gap: 12px; min-width: 0; }')
+    expect(siteStyles).toContain('.group-card__stats { display: grid; grid-template-columns: repeat(3, minmax(84px, 1fr)); gap: 8px; width: min(100%, 320px); margin: 2px 0 0; }')
+    expect(siteStyles).toContain('.group-card h2 { margin: 0; font-family: var(--reading-font); font-size: 1.32rem; line-height: 1.28;')
+  })
+
   it('locks the reader sidebar width and reduces headline sizes for the detail page', () => {
     expect(siteStyles).toContain('.reader-shell { grid-template-columns: 320px minmax(0, 1fr); }')
     expect(siteStyles).toContain('.reader-sidebar { width: 320px; min-width: 320px; max-width: 320px; }')
